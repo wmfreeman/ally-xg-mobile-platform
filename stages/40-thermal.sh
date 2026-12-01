@@ -16,10 +16,9 @@
 #
 # THE DEPLOYED NAMES ARE LOAD-BEARING. The unit is glados-thermal.service
 # and the socket is /run/glados-thermal.sock. The socket path is compiled
-# into the daemon, and an external socket consumer connects
-# to it by that exact path. Renaming the unit here without rebuilding the
-# daemon and every consumer gives you a host whose fans run but whose tools
-# cannot see them.
+# into the daemon, and every socket consumer connects to it by that exact
+# path. Renaming the unit here without rebuilding the daemon and every
+# consumer gives you a host whose fans run but whose tools cannot see them.
 #
 # NO UDEV RULE, deliberately. Earlier versions installed one that restarted
 # the service on dock hotplug, because a re-plugged eGPU returns with

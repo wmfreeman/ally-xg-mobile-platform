@@ -9,10 +9,10 @@
 
 # Deployed names. These are LOAD-BEARING and deliberately not derived from
 # the repo name: the daemon compiles /run/glados-thermal.sock in as its
-# control socket, and an external socket consumer connects
-# to that exact path. Renaming the unit without also rebuilding the daemon
-# and every socket consumer produces a host where the fans run but nothing
-# can read them. Override only if you are migrating all three together.
+# control socket, and every socket consumer connects to that exact path.
+# Renaming the unit without also rebuilding the daemon and every socket
+# consumer produces a host where the fans run but nothing can read them.
+# Override only if you are migrating all three together.
 : "${UNIT_NAME:=glados-thermal}"
 : "${DAEMON_PATH:=/usr/local/sbin/glados-thermal.py}"
 : "${CONF_PATH:=/etc/system-thermal-daemon.conf}"

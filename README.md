@@ -305,6 +305,32 @@ detached — the platform is expected to be correct with the dock off.
 
 ---
 
+## Tests
+
+The ladder logic is tested **offline** — no hardware, no root, no dock. The
+suite builds a fake `/sys` and `/proc` in a tmpdir, replaces the clock, and
+drives the real governor through it, so every gate is exercised on *both*
+surfaces (the `surface` fixture is parameterised over `ally` and `dock` —
+that parameterisation *is* the assertion that the machinery is shared).
+
+```bash
+python3 -m venv .venv && .venv/bin/pip install pytest
+.venv/bin/python -m pytest tests/ -q
+```
+
+| File | Pins |
+|---|---|
+| `tests/test_thermal_daemon_ladder.py` | Descent gating, hysteresis, dwell, backoff, closed-loop verification, the coupling, and the structural floor — including `no_rung_on_either_surface_can_reach_zero` and `even_a_zeroed_curve_cannot_stop_a_fan`. |
+| `tests/test_thermal_daemon_config.py` | The shipped `.conf` parses, passes its own validator, states every compiled-in tunable, and equals the compiled defaults exactly. A bad floor is refused, loudly, and the defaults run. |
+
+The safety properties this project exists to hold are **named tests**, not
+comments. `test_a_junction_excursion_forces_the_dock_top_not_one_rung` is the
+eGPU over-temperature switch; `test_the_floor_is_the_operators_swept_choice_on_both_surfaces`
+is the measured resting floor. Changing a threshold without changing a test
+means one of the two is wrong.
+
+---
+
 ## Known traps
 
 - **The dock can be attached and still invisible.** `egpu_enable` does not
@@ -348,6 +374,7 @@ thermal/bin/            system-thermal-daemon.py
 thermal/config/         system-thermal-daemon.conf (shipped defaults)
 thermal/systemd/        glados-thermal.service, egpu-enable.service
 bin/                    platform tools → /usr/local/bin
+tests/                  offline test suite (no hardware, no root)
 docs/FINDINGS.md        the measurements and dead ends behind every choice
 docs/THERMAL-GUARD.md   the inference-time guard
 docs/HARDWARE-STATE.md  the captured state this repo reproduces

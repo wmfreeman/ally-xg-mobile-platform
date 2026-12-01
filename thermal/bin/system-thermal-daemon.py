@@ -46,11 +46,12 @@ copies of the descent gate, it is wrong: parameterise instead.
 DEPLOYED NAMES, deliberately unchanged: the systemd unit stays
 `glados-thermal.service` (ExecStart=/usr/local/sbin/glados-thermal.py)
 and the control socket stays /run/glados-thermal.sock. Both are load-
-bearing — the running unit on this host, an external socket consumer,
-and every journalctl habit built against them — and renaming either
-would break a deployed host for a purely cosmetic win. If they are ever
-renamed, the deploy instructions must migrate the unit file, the socket
-consumers, and the operator's muscle memory in one step.
+bearing — the running unit on this host, every socket consumer that
+connects by that exact path, and every journalctl habit built against
+them — and renaming either would break a deployed host for a purely
+cosmetic win. If they are ever renamed, the deploy instructions must
+migrate the unit file, the socket consumers, and the operator's muscle
+memory in one step.
 
 WHY THIS EXISTS. On 2026-08-07 the host hard-powered-off mid-inference:
   amdgpu 0000:03:00.0: ERROR: GPU over temperature range(SW CTF) detected!
@@ -91,30 +92,29 @@ lever and is applied instead.
 
 ================================ THE CONTROL SOCKET ==========================
 
-Added for the operator's "shutdown system" button. The web UI runs as `glados`
-and can do ZERO fan control: every knob that matters is root-owned (the
-asus_custom_fan_curve hwmon, /dev/hidraw* for the dock, platform_profile, the
-eGPU's runtime PM). polkit is not an option — there is no graphical session on
-this host, so there is no agent to ask — and putting sudo inside an
-unauthenticated LAN-facing web process is the wrong shape. So this daemon,
-which already owns every one of those knobs, grows a control interface, and
-one owner per knob is preserved.
+Every thermal knob on this box is root-owned (the asus_custom_fan_curve
+hwmon, /dev/hidraw* for the dock, platform_profile, the eGPU's runtime PM),
+so an unprivileged caller cannot move a fan without either sudo or a second
+controller on the same knob — and a second controller on one knob is the
+failure mode this project has hit twice. So the daemon that already owns
+those knobs exposes a control interface instead, and one owner per knob is
+preserved.
 
-  socket   /run/glados-thermal.sock, root:glados, 0660. The socket GROUP is
+  socket   /run/glados-thermal.sock, root:<group>, 0660. The socket GROUP is
            the authorization boundary: filesystem-checkable, no sudo, no
            setuid, and revocable with a chgrp.
 
-  protocol VERB-ONLY. Three verbs, no parameters, ever:
+  protocol A CLOSED VOCABULARY. Every verb is compiled in and takes no
+           caller-supplied value:
                status        what the fans are actually doing
                mode max      the cooling curve
                mode quiet    the passive curve — SUBJECT TO THE INTERLOCK
            It never accepts a duty value, a curve, a device path, a pid or a
-           temperature from the caller. There is therefore no input to
-           validate and no way for a caller to ask for a state the daemon
-           does not already believe in. That is deliberate: the endpoint that
-           reaches this socket is itself unauthenticated on the LAN by
-           operator decision, so the smallest possible vocabulary is the
-           whole defence.
+           temperature. There is therefore no input to validate and no way
+           for a caller to ask for a state the daemon does not already
+           believe in. Adding a verb is adding a state this daemon already
+           implements and can refuse on its own evidence; it is not adding
+           a parameter.
 
   interlock `mode quiet` is REFUSED unless this daemon confirms, ITSELF, all
            three of:
@@ -145,11 +145,11 @@ one owner per knob is preserved.
            significant load appears within SPINUP_WATCHDOG_S, the daemon
            releases the operator pin — descent then resumes on the ladder's
            own gates.
-           This covers "fans pinned at 6500 rpm forever because the GUI
-           died mid-sequence". It applies ONLY to a socket-requested max:
-           the boot default is the top of the ladder UNPINNED, and a
-           watchdog on that would be redundant — the ladder already walks
-           down by itself when the gates pass.
+           This covers "fans pinned at 6500 rpm forever because whatever
+           asked for maximum died mid-sequence". It applies ONLY to a
+           socket-requested max: the boot default is the top of the
+           ladder UNPINNED, and a watchdog on that would be redundant —
+           the ladder already walks down by itself when the gates pass.
 
 ================================ THE LADDER ==================================
 
@@ -360,8 +360,8 @@ QUIET_CURVE = [(30, 55), (40, 65), (50, 147), (55, 185),
 # Status labels. Not a state variable any more — the state is ctx['rung']
 # plus ctx['pinned'], and the label is derived (mode_label). 'max' and
 # 'quiet' keep their exact old meanings at the ladder's endpoints so that
-# every existing consumer (an external socket consumer greps mode=="max";
-# the journal greps mode=quiet) reads on unchanged.
+# the journal's own mode=quiet / mode=max greps, and anything reading the
+# status socket, go on reading unchanged.
 MODE_MAX, MODE_QUIET, MODE_STEPPING = 'max', 'quiet', 'stepping'
 
 REASSERT = 10.0
@@ -2592,7 +2592,8 @@ def listen():
     except (KeyError, OSError) as e:
         os.chmod(SOCKET_PATH, 0o600)
         log(f'socket: group {SOCKET_GROUP!r} unavailable ({e}) — socket left '
-            f'0600 (root only). The UI will not be able to move the fans.')
+            f'0600 (root only). Nothing but root will be able to move '
+            f'the fans.')
     return srv
 
 def serve_one(srv, ctx):
@@ -2626,12 +2627,11 @@ def handle(verb, ctx):
         # ALWAYS allowed and never gated. Raising fans is loud and wasteful
         # and cannot hurt anything; there is no state of the machine in
         # which refusing to cool it is the right answer. This is the
-        # operator's PIN: automatic descent stays disabled until a granted
+        # operator's pin: automatic descent stays disabled until a granted
         # `mode quiet` (or the spin-up watchdog) releases it.
         #
-        # BOTH LADDERS, because the verb takes no target and never will
-        # (see 'mode quiet' below): an operator who asks this machine for
-        # maximum is asking for every fan it has.
+        # BOTH LADDERS, because the verb takes no target: an operator who
+        # asks this machine for maximum is asking for every fan it has.
         for key in SURFACE_KEYS:
             st = ctx['surfaces'][key]
             if st['rung'] != RUNG_TOP:
@@ -2663,14 +2663,12 @@ def handle(verb, ctx):
         # this verb still asks one. The pin is whole-machine and the verb
         # takes no target, so the grant is the AND of both surfaces and
         # the refusal names which one said no (`status` reports both
-        # verdicts either way). `mode quiet dock` was considered and
-        # refused: a verb that takes a target is a parameter by another
-        # name, and this socket is reachable unauthenticated on the LAN
-        # by explicit operator decision — the smallest possible
-        # vocabulary is the whole defence. The cost of the AND is
-        # bounded and self-correcting: a grant only releases the pin,
-        # each ladder then descends on its own gates anyway, and the
-        # spin-up watchdog releases an unfulfilled pin by itself.
+        # verdicts either way). The cost of the AND is bounded and
+        # self-correcting: a grant only releases the pin, each ladder
+        # then descends on its own gates anyway, and the spin-up
+        # watchdog releases an unfulfilled pin by itself. A per-surface
+        # quiet verb remains possible — it would be a second compiled-in
+        # verb, not a parameter — but nothing has needed one yet.
         ok, reason, facts = interlock()
         held = ctx['interlock_ok_since']
         waited = 0.0 if held is None else now() - held
