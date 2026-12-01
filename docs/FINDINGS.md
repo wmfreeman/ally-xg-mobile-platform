@@ -997,3 +997,78 @@ floor never had to carry it. The physical argument in §16 is **confirmed by
 measurement**: the APU feeds that card and heats up doing it. `couple_floor_rung`
 should NOT be retired to the bottom rung; the case §16 raised for doing so is
 now closed against.
+
+## 18. CLOSED: the guard's calibration — it was reading the card correctly and judging it against the wrong numbers (recalibrated 2026-12-01)
+
+§17 ended by naming the defect: *"What **is** wrong is the **calibration**, and
+it is a threshold problem, not a sensor problem — see §18."* This is §18. It
+was never written, and the guard ran on the wrong numbers for the whole
+interval.
+
+### What the wrong numbers did
+
+`thermal-guard.sh` shipped with `PAUSE=58` (edge) and `RESUME=48`. Against
+that, the guard's own per-turn traces for both self-replicate runs recorded:
+
+| | measured, fans working |
+|---|---|
+| peak edge | **58–68 °C** |
+| peak junction | 72–83 °C |
+| turns paused | **11 of 12 scored** |
+
+The pause threshold sat **at the bottom of the band the card occupies when
+everything is working correctly**. So the guard was not catching an excursion;
+it was interrupting healthy work, on nearly every turn, and truncating
+generations that were scored `UNSCORED` as a result.
+
+### The numbers the card itself declares
+
+Read from the eGPU's hwmon on 2026-12-01 (`0000:03:00.0`, `hwmon8`):
+
+```
+temp1_label edge        temp1_crit 100000   temp1_emergency 105000
+temp2_label junction    temp2_crit 100000   temp2_emergency 105000
+temp3_label mem         temp3_crit 105000   temp3_emergency 110000
+```
+
+`temp*_crit = 100 °C` **is** the SW CTF of §1 — the one that calls
+`orderly_poweroff()` on the host. That is the number the guard exists to stay
+away from, and it is 32 °C above where the guard was pausing.
+
+### The recalibration
+
+```
+pause_edge_c       58 -> 80    12C above the measured healthy peak (68),
+                               20C under crit (100)
+resume_edge_c      48 -> 70    just above the healthy peak, so a pause ends
+                               instead of immediately re-firing; 10C hysteresis
+ceiling_junction_c 95 -> 95    UNCHANGED. It never misfired, and junction is a
+                               tripwire, not a control signal (s4)
+max_wait_s        300 -> 300   unchanged
+```
+
+Edge remains the gated channel. Junction moves 30 °C in half a second (§4), so
+no junction threshold can be controlled on — it can only be a backstop.
+
+### Why 80 is the right side of the daemon, not an independent guess
+
+`DOCK_LADDER_C` tops out at edge **56 °C**: above that the dock fan is already
+at `pwm=255`. So the guard firing at edge 80 means *"the air has been maxed for
+a long time and the card is still 24 °C higher"*. That is the correct moment to
+stop generating heat — and it is unreachable in normal operation, which is
+exactly what the old threshold got wrong.
+
+### Where the numbers now live
+
+In the daemon, as `GUARD_INFERENCE`, published by the `status` socket and read
+from there by `thermal-guard.sh` at startup. The script keeps the same values
+as compiled-in fallbacks for an unreachable daemon, and
+`tests/test_guard_calibration_agreement.py` holds the two identical.
+
+### Not measured
+
+These thresholds are **derived from measured values, not themselves swept**. No
+run has yet driven this card to edge 80 °C with the recalibrated guard armed.
+The claim here is only that 80/70 cannot fire during healthy operation and
+retains 20 °C of headroom under the hardware trip — not that 80 °C is the
+optimum. A sweep belongs here when one has been run.

@@ -105,7 +105,8 @@ Stage 15 also catches the silent killer: a **blacklisted** `asus_wmi` /
 `asus_nb_wmi`. That failure is total and says nothing in the journal — no fan
 curve, no gate, no explanation.
 
-> **Kernel version.** Validated on **7.0.0-34-generic**. A stock Ubuntu 24.04
+> **Kernel version.** Validated on **7.0.0-34-generic**, and running on
+> **7.0.0-44-generic** as of 2026-12-01. A stock Ubuntu 24.04
 > install ships 6.8. Stage 15 tests for the *attributes* rather than trusting a
 > version number; if `egpu_enable` or `asus_custom_fan_curve` is absent, it
 > tells you to install `linux-generic-hwe-24.04` and re-run.
@@ -146,6 +147,64 @@ config can move the floor; it cannot remove it.
 
 Measured resting floor on this platform: **dock PWM 131 (~51 %), Ally
 3900 rpm**.
+
+### Performance profiles
+
+Four profiles, switched live over the control socket. The axis is **not the
+curves** — it is *what evidence is allowed to force the fans to maximum*.
+
+The ladder was tuned for inference, where a 14B spin-up puts 160 W into the
+dock in seconds: by the time a thermometer has moved, the heat is already in
+the heatsink, so it pre-empts on **load** and goes to the top before any
+temperature confirms it. That bet is right for inference and wrong for a game,
+which draws a steady moderate load with a slow ramp.
+
+| evidence → maximum | passive | balanced | aggressive | inference |
+|---|---|---|---|---|
+| control sensor unreadable | ✓ | ✓ | ✓ | ✓ |
+| emergency ceiling exceeded | ✓ | ✓ | ✓ | ✓ |
+| temp above the current rung's bar | ✓ | ✓ | ✓ | ✓ |
+| rate of rise | — | ✓ | ✓ | ✓ |
+| significant load (power/busy/Tctl) | — | — | ✓ | ✓ |
+| an engine process appeared | — | — | — | ✓ |
+
+**The first three rows are the safety switch and no profile can turn them
+off.** They are deliberately absent from every profile's ascent set. A profile
+tunes how *eager* the daemon is; it never decides whether the daemon answers a
+card that is genuinely too hot.
+
+Each profile also moves both power levers, and shifts where the ladder rests:
+
+| | ladder offset | APU `platform_profile` | eGPU `pp_power_profile_mode` | guard |
+|---|---|---|---|---|
+| `passive` | +6 °C | `quiet` | `2 POWER_SAVING` | — |
+| `balanced` | +3 °C | `balanced` | `0 BOOTUP_DEFAULT` | — |
+| `aggressive` | 0 °C | `performance` | `1 3D_FULL_SCREEN` | — |
+| `inference` | 0 °C | `performance` | `5 COMPUTE` | **armed** |
+
+A higher offset lets the ladder sit on a quieter rung up to a higher
+temperature. `aggressive` and `inference` carry **offset 0** — exactly the
+measured ladder, unshifted.
+
+> **`rung 0` is `MAX_CURVE` in every profile, byte for byte**, and
+> `_assert_ladder()` proves it on every candidate. "Passive" can never mean
+> "cannot be cooled". `floor_duty`, `never_stops()` and the dock's junction
+> ceiling are identical in all four and unreachable from a profile.
+
+> **The offsets are DERIVED, not measured.** The committed thresholds are
+> measured; shifting them uniformly preserves ordering and spacing, but the
+> shifted values have not themselves been swept. They are deliberately small
+> for that reason.
+
+The selection **persists across a reboot** (`/var/lib/ally-platform/profile`).
+Every surface still boots at rung 0, so a hot boot has the whole fan range
+available regardless of which profile is restored.
+
+```bash
+ally-platform                      # interactive menu
+ally-platform status               # profile, both ladders, guard, sensors
+ally-platform profile inference    # switch live; no restart, no sudo
+```
 
 ### Tuning
 
@@ -274,12 +333,13 @@ index 0, which is how it survives casual testing.
 
 | Command | What it tells you |
 |---|---|
+| **`ally-platform`** | **The front door.** Interactive menu, or `status` / `profile <name>` / `gpu on\|off\|status` / `guard -- <cmd>`. Owns no policy; wraps the three tools below. |
 | `egpu-enable.sh` | Opens the PCIe gate and waits for link-up. `--status`, `--disable`, `--timeout N`. |
 | `egpu-status.sh` | One screen: gate, PCI, driver, render nodes, ROCm/Vulkan, both fan ladders, thermals. No root. |
 | `egpu-wait.sh [secs]` | Blocks until the card is genuinely ready (4 independent checks). Exit 1 on timeout. Writes nothing. |
 | `gpu_resolve.sh <role> <verb>` | `index`, `vkindex`, `gfx`, `pci`, `render`, `check`, `vkcheck`. |
 | `gpu-watch.sh [out.csv]` | Per-second telemetry during a live run. |
-| `thermal-guard.sh <cmd>` | Runs a job under a junction-temperature guard. |
+| `thermal-guard.sh <cmd>` | Runs a job under an **edge**-temperature guard that SIGSTOPs it while the card is hot. Armed only by the `inference` profile; thresholds come from the daemon. `--force` to guard regardless. |
 | `xgm-fan.py`, `xgm-fan-probe.py`, `xgm-fan-hold.py` | Direct dock HID tools — diagnostics only. |
 
 > The dock tools write to the same fan the daemon owns. Using them while the
@@ -322,6 +382,8 @@ python3 -m venv .venv && .venv/bin/pip install pytest
 |---|---|
 | `tests/test_thermal_daemon_ladder.py` | Descent gating, hysteresis, dwell, backoff, closed-loop verification, the coupling, and the structural floor — including `no_rung_on_either_surface_can_reach_zero` and `even_a_zeroed_curve_cannot_stop_a_fan`. |
 | `tests/test_thermal_daemon_config.py` | The shipped `.conf` parses, passes its own validator, states every compiled-in tunable, and equals the compiled defaults exactly. A bad floor is refused, loudly, and the defaults run. |
+| `tests/test_thermal_daemon_profiles.py` | Every profile, on both surfaces. Chiefly the **negatives**: no profile can lower `rung 0`, lower the floor, move the junction ceiling, or stop the daemon answering an unreadable sensor / a ceiling excursion / a temperature over the rung's bar. Plus that switching twice cannot compound the ladder offset. |
+| `tests/test_guard_calibration_agreement.py` | `thermal-guard.sh`'s fallback thresholds equal the daemon's `GUARD_INFERENCE`, it still gates on edge, and it still fails closed. Two copies of one calibration, held identical. |
 
 The safety properties this project exists to hold are **named tests**, not
 comments. `test_a_junction_excursion_forces_the_dock_top_not_one_rung` is the
@@ -353,10 +415,16 @@ means one of the two is wrong.
 - **Don't trust a dock fan readback.** `SetFanCurve` writes the active curve,
   which `GetFanCurveTable` cannot read back. Trust the fan, not the readback.
   The curve is volatile — hence the re-assert loop.
+- **There is no adjustable power cap on the eGPU.** `power1_cap` reads
+  `min == max == default == 165 W` even with `ppfeaturemask=0xfff7ffff` in
+  force and OverDrive unlocked, so the driver exposes no range to set. The
+  eGPU's power lever is `pp_power_profile_mode` (amdgpu's semantic modes);
+  `power_dpm_force_performance_level` stays at `auto` in every profile, since
+  forcing it `low` pins the card to 300 MHz.
 - **`ppt_*` is deliberately left alone.** Those read 5 while the APU was
   measured drawing 21 W, the units are undocumented, and whether RC71L
-  firmware clamps an out-of-design value is unknown.
-  `platform_profile=performance` is the supported lever and is what's used.
+  firmware clamps an out-of-design value is unknown. `platform_profile` is the
+  supported APU lever and is what the profiles move.
 - **Both GPUs can serve concurrently, at a cost.** eGPU decode 35.4 → 27.7 t/s
   (−22 %), iGPU 82.2 → 79.9 t/s (−3 %); eGPU peak 54 °C / 162 W. They share
   PCIe and memory bandwidth.
@@ -373,6 +441,7 @@ stages/                 00-preflight … 60-verify
 thermal/bin/            system-thermal-daemon.py
 thermal/config/         system-thermal-daemon.conf (shipped defaults)
 thermal/systemd/        glados-thermal.service, egpu-enable.service
+bin/ally-platform       the CLI front door (menu + subcommands)
 bin/                    platform tools → /usr/local/bin
 tests/                  offline test suite (no hardware, no root)
 docs/FINDINGS.md        the measurements and dead ends behind every choice

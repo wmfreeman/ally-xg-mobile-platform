@@ -14,7 +14,7 @@ predicts applied 50 where a *stopped fan* was measured.
 | | |
 |---|---|
 | OS | Ubuntu 24.04.5 LTS |
-| Kernel | 7.0.0-34-generic |
+| Kernel | 7.0.0-34-generic *(captured; the host runs 7.0.0-44-generic as of 2026-12-01)* |
 | Platform | ASUS ROG Ally, Z1 Extreme (Phoenix1) |
 | Kernel cmdline | `amdgpu.ppfeaturemask=0xfff7ffff` |
 

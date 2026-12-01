@@ -109,6 +109,11 @@ preserved.
                status        what the fans are actually doing
                mode max      the cooling curve
                mode quiet    the passive curve — SUBJECT TO THE INTERLOCK
+               profile passive | balanced | aggressive | inference
+                             the performance profile — four exact
+                             strings, one per compiled-in tuning. See
+                             THE PERFORMANCE PROFILES below for what
+                             each one moves and what none of them can.
            It never accepts a duty value, a curve, a device path, a pid or a
            temperature. There is therefore no input to validate and no way
            for a caller to ask for a state the daemon does not already
@@ -1076,6 +1081,308 @@ for _k, _spec in _SURFACE_SPEC.items():
         raise AssertionError(f'{_k}: config spec and defaults disagree')
 
 
+# ========================= THE PERFORMANCE PROFILES ========================
+#
+# FOUR POSITIONS ON ONE AXIS, and the axis is NOT the curves — it is WHAT
+# EVIDENCE IS ALLOWED TO FORCE THE FANS TO MAXIMUM.
+#
+# The ladder was tuned for inference, where a 14B spin-up puts 160 W into
+# the dock in seconds: by the time a THERMOMETER has moved the heat is
+# already in the heatsink, so the ladder pre-empts on LOAD (power draw,
+# utilisation, Tctl) and goes to the top before any temperature confirms
+# it. That bet is right for inference and wrong for a game, which draws a
+# steady moderate load with a slow thermal ramp — pre-empting there means
+# full fans for a whole session with no thermal justification.
+#
+#   evidence                           passive balanced aggressive inference
+#   ---------------------------------- ------- -------- ---------- ---------
+#   control sensor UNREADABLE             Y        Y         Y         Y
+#   emergency ceiling exceeded            Y        Y         Y         Y
+#   temp above the current rung's bar     Y        Y         Y         Y
+#   rate of rise (heat is arriving)       -        Y         Y         Y
+#   significant load (power/busy/Tctl)    -        -         Y         Y
+#   an engine process appeared (hint)     -        -         -         Y
+#
+# THE FIRST THREE ROWS ARE THE SAFETY SWITCH AND NO PROFILE CAN TURN THEM
+# OFF. They are deliberately absent from every profile's ascent set,
+# because they are not optional: govern_surface consults the set only for
+# the last three. A profile tunes how EAGER this daemon is; it never
+# decides whether the daemon answers a card that is genuinely too hot.
+#
+# RUNG 0 IS MAX_CURVE IN EVERY PROFILE, byte for byte — _assert_ladder
+# proves it on every candidate install_config builds, so "passive" can
+# never mean "cannot be cooled". What a profile moves is where the ladder
+# RESTS: ladder_offset_c shifts every entry threshold, and a higher
+# offset lets the ladder sit on a lower (quieter) rung up to a higher
+# temperature. floor_duty, never_stops(), clamp_to_floor() and the dock's
+# junction ceiling are untouched by every profile and unreachable from
+# one.
+#
+# DERIVED, NOT MEASURED — the offsets. ALLY_LADDER_C and DOCK_LADDER_C
+# are measured; shifting them uniformly preserves their ordering and
+# their gaps, but the SHIFTED values have not themselves been swept. They
+# are deliberately small for that reason, and a sweep belongs in FINDINGS
+# before they are widened. Aggressive and inference carry offset 0.0 —
+# i.e. exactly the measured ladder, unchanged.
+#
+# THE POWER HALF. Each profile also sets the two power levers this
+# platform actually has:
+#
+#   platform_profile       the APU. quiet | balanced | performance are the
+#                          firmware's own choices (platform_profile_choices
+#                          on this host); performance also moves
+#                          throttle_thermal_policy to 1.
+#   pp_power_profile_mode  the eGPU, amdgpu's own semantic modes. NOT a
+#                          wattage: power1_cap reads min == max ==
+#                          default == 165 W on this card, so there is no
+#                          adjustable power cap to set at all (FINDINGS
+#                          s5). These modes shape the clock and power
+#                          heuristic instead, and COMPUTE and
+#                          3D_FULL_SCREEN are the vendor's own names for
+#                          exactly the two workloads this box runs.
+#
+# ppt_* stays untouched, for the reasons at the top of this file.
+# power_dpm_force_performance_level stays at `auto` in all four: forcing
+# it `low` pins the card to 300 MHz, which is far blunter than passive
+# means.
+
+ASCENT_RISE, ASCENT_LOAD, ASCENT_HINT = 'rise', 'load', 'hint'
+
+PROFILE_PASSIVE, PROFILE_BALANCED = 'passive', 'balanced'
+PROFILE_AGGRESSIVE, PROFILE_INFERENCE = 'aggressive', 'inference'
+PROFILE_KEYS = (PROFILE_PASSIVE, PROFILE_BALANCED,
+                PROFILE_AGGRESSIVE, PROFILE_INFERENCE)
+
+#: What a host with no saved profile runs. Aggressive, not passive: an
+#: unknown machine gets the eager tuning until somebody says otherwise.
+DEFAULT_PROFILE = PROFILE_AGGRESSIVE
+
+#: THE INFERENCE GUARD'S THRESHOLDS — recalibrated 2026-12-01.
+#:
+#: thermal-guard.sh pauses the WORKLOAD (SIGSTOP on its process group)
+#: when the card is hot. This daemon can only move air, so the guard is
+#: the other half of the answer, and it is armed by the inference profile
+#: and no other.
+#:
+#: THE OLD NUMBERS WERE WRONG, AND IT IS ON THE RECORD WHY. FINDINGS s17
+#: closed by naming the CALIBRATION — not the sensor, not the message —
+#: as the defect, and deferred the fix to a section that was never
+#: written. At pause_edge 58 C the guard paused on 11 of 12 scored turns
+#: of a real run, while this card's healthy peak with the fans working is
+#: edge 68 C / junction 83 C: the threshold sat BELOW the band the card
+#: occupies when everything is correct, so it throttled healthy work.
+#:
+#: The card declares its own limits, read from its hwmon: temp1_crit ==
+#: temp2_crit == 100 C — that is the SW CTF that powers the HOST off —
+#: and temp1_emergency == temp2_emergency == 105 C.
+#:
+#:   pause_edge_c   80.0  12 C above the measured healthy peak, 20 C under
+#:                        crit. EDGE is the gated channel because junction
+#:                        moves 30 C in half a second (s4) and cannot be
+#:                        controlled on.
+#:   resume_edge_c  70.0  just above the healthy peak, so a pause ends
+#:                        promptly rather than oscillating. 10 C hysteresis.
+#:   ceiling_junction_c
+#:                  95.0  UNCHANGED. An emergency tripwire, not a control
+#:                        signal, and it never misfired.
+#:   max_wait_s    300.0  unchanged.
+#:
+#: COHERENT WITH THIS DAEMON BY CONSTRUCTION: DOCK_LADDER_C tops out at
+#: edge 56 C, so by edge 80 the dock fan has been at maximum for a long
+#: time already. The guard firing therefore means "the air is maxed and
+#: the card is STILL climbing", which is the moment to stop making heat —
+#: not the first response to heat.
+GUARD_INFERENCE = {
+    'pause_edge_c': 80.0,
+    'resume_edge_c': 70.0,
+    'ceiling_junction_c': 95.0,
+    'max_wait_s': 300.0,
+}
+
+PROFILES = {
+    PROFILE_PASSIVE: {
+        'ascent': frozenset(),
+        'ladder_offset_c': 6.0,
+        'platform_profile': 'quiet',
+        'pp_mode': 2,
+        'pp_name': 'POWER_SAVING',
+        'guard': None,
+        'blurb': 'quietest; the fans answer temperature only',
+    },
+    PROFILE_BALANCED: {
+        'ascent': frozenset((ASCENT_RISE,)),
+        'ladder_offset_c': 3.0,
+        'platform_profile': 'balanced',
+        'pp_mode': 0,
+        'pp_name': 'BOOTUP_DEFAULT',
+        'guard': None,
+        'blurb': 'general desktop; pre-empts on a fast rise, not on load',
+    },
+    PROFILE_AGGRESSIVE: {
+        'ascent': frozenset((ASCENT_RISE, ASCENT_LOAD)),
+        'ladder_offset_c': 0.0,
+        'platform_profile': 'performance',
+        'pp_mode': 1,
+        'pp_name': '3D_FULL_SCREEN',
+        'guard': None,
+        'blurb': 'gaming and heavy desktop; the measured ladder, unshifted',
+    },
+    PROFILE_INFERENCE: {
+        'ascent': frozenset((ASCENT_RISE, ASCENT_LOAD, ASCENT_HINT)),
+        'ladder_offset_c': 0.0,
+        'platform_profile': 'performance',
+        'pp_mode': 5,
+        'pp_name': 'COMPUTE',
+        'guard': dict(GUARD_INFERENCE),
+        'blurb': 'inference; engine hint on and thermal-guard armed',
+    },
+}
+
+#: The vocabulary stays CLOSED: four exact strings, built from the four
+#: compiled-in profiles. `profile passive 3` is an unknown verb, not a
+#: parameter that needs validating.
+PROFILE_VERBS = {f'profile {name}': name for name in PROFILE_KEYS}
+
+#: Where the selection lives across a restart. /var/lib, not /run: the
+#: operator's decision was that a box left in passive comes back in
+#: passive.
+STATE_DIR = '/var/lib/ally-platform'
+PROFILE_STATE = f'{STATE_DIR}/profile'
+
+# Proved at import, before any hardware is touched.
+if set(PROFILES) != set(PROFILE_KEYS):
+    raise AssertionError('PROFILES and PROFILE_KEYS disagree')
+if PROFILES[PROFILE_AGGRESSIVE]['ladder_offset_c'] != 0.0:
+    raise AssertionError('aggressive must BE the measured ladder, unshifted')
+if PROFILES[PROFILE_INFERENCE]['ladder_offset_c'] != 0.0:
+    raise AssertionError('inference must BE the measured ladder, unshifted')
+for _n, _p in PROFILES.items():
+    if _p['ascent'] - {ASCENT_RISE, ASCENT_LOAD, ASCENT_HINT}:
+        raise AssertionError(f'profile {_n}: unknown ascent evidence')
+    if _p['ladder_offset_c'] < 0.0:
+        raise AssertionError(
+            f'profile {_n}: a NEGATIVE offset would lower the thresholds, '
+            f'i.e. hold the fans high on a cooler card than the measured '
+            f'ladder does. That is not what a profile is for.')
+    if (_p['guard'] is not None) != (_n == PROFILE_INFERENCE):
+        raise AssertionError('only the inference profile arms the guard')
+if PROFILES[PROFILE_PASSIVE]['ascent']:
+    raise AssertionError('passive answers temperature only')
+
+
+def ascent_summary(name):
+    """The profile's optional evidence, in the order govern_surface asks."""
+    a = PROFILES[name]['ascent']
+    got = [k for k in (ASCENT_RISE, ASCENT_LOAD, ASCENT_HINT) if k in a]
+    return ', '.join(got) if got else 'temperature only'
+
+
+def profile_values(name):
+    """CONFIG_BASE with ``name``'s ladder offset applied to every
+    surface's entry thresholds.
+
+    ALWAYS derived from CONFIG_BASE — the operator's file, or the
+    compiled-in defaults — never from whatever is installed now, or
+    switching profiles twice would compound the offsets.
+
+    Rung 0 has no threshold (None) and keeps it: the top is
+    unconditional in every profile. A uniform shift preserves both the
+    ordering and the minimum gap the validator requires, so an offset
+    cannot build a ladder config_problems() would refuse for shape.
+    """
+    off = PROFILES[name]['ladder_offset_c']
+    v = {scope: dict(d) for scope, d in CONFIG_BASE.items()}
+    if off:
+        for key in SURFACE_KEYS:
+            edges = tuple(v[key]['LADDER_C'])
+            v[key]['LADDER_C'] = (edges[0],) + tuple(x + off
+                                                     for x in edges[1:])
+    return v
+
+
+def apply_profile(ctx, name):
+    """Install ``name``'s tuning. Returns [] on success, or the refusal
+    lines — in which case NOTHING changed and the old tuning still runs.
+
+    install_config() is the same all-or-nothing path a config file takes,
+    so a profile is re-proved against the structural floor exactly as a
+    file is. base=False: a profile must not become the new base.
+    """
+    v = profile_values(name)
+    problems = config_problems(v) or install_config(v, base=False)
+    if problems:
+        return problems
+    ctx['profile'] = name
+    ctx['ascent'] = PROFILES[name]['ascent']
+    ctx['power_applied'] = None      # force a re-assert and one log line
+    ctx['dirty'] = True
+    return []
+
+
+def load_saved_profile():
+    """(name, reason) — the profile this host was last set to.
+
+    PERSISTED VERBATIM, by operator decision: a box left in passive comes
+    back in passive, with no forced maximum-cooling phase first. That is
+    safe for the reasons stated above — rung 0 is MAX_CURVE in every
+    profile, every surface still BOOTS at rung 0, and the safety switch
+    is not in any profile's ascent set — so the first tick of a hot boot
+    has the entire fan range available and the thermal gates still own
+    it. A corrupt or unknown value falls back and SAYS SO.
+    """
+    try:
+        with open(PROFILE_STATE) as f:
+            name = f.read().strip()
+    except OSError:
+        return DEFAULT_PROFILE, (f'no saved profile at {PROFILE_STATE} — '
+                                 f'running {DEFAULT_PROFILE}')
+    if name in PROFILES:
+        return name, f'restored the saved profile {name!r}'
+    return DEFAULT_PROFILE, (
+        f'saved profile {name[:32]!r} is not one of '
+        f'{", ".join(PROFILE_KEYS)} — running {DEFAULT_PROFILE}')
+
+
+def save_profile(name):
+    """Best effort, atomically. A profile that cannot be PERSISTED still
+    APPLIES: losing the selection across a reboot is a papercut, while
+    refusing to move the fans because /var is read-only is a fault."""
+    try:
+        os.makedirs(STATE_DIR, exist_ok=True)
+        tmp = f'{PROFILE_STATE}.new'
+        with open(tmp, 'w') as f:
+            f.write(name + '\n')
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, PROFILE_STATE)
+        return True
+    except OSError as e:
+        log(f'profile: cannot persist to {PROFILE_STATE} ({e}) — {name} is '
+            f'applied but will not survive a restart')
+        return False
+
+
+def profile_status(ctx):
+    """What `status` says about the profile, in one place so the socket
+    and the guard read the SAME numbers. The guard's thresholds are
+    reported here and nowhere else: one copy of the calibration."""
+    name = ctx['profile']
+    p = PROFILES[name]
+    return {
+        'profile': name,
+        'profiles': list(PROFILE_KEYS),
+        'profile_blurb': p['blurb'],
+        'profile_ascent': sorted(p['ascent']),
+        'profile_ascent_summary': ascent_summary(name),
+        'ladder_offset_c': p['ladder_offset_c'],
+        'platform_profile': p['platform_profile'],
+        'pp_power_profile_mode': p['pp_mode'],
+        'pp_power_profile_name': p['pp_name'],
+        'guard_armed': p['guard'] is not None,
+        'guard': dict(p['guard']) if p['guard'] else None,
+    }
+
+
 def config_scopes():
     """The scope every section belongs to: 'shared' for the machinery
     sections, the surface key for a surface's own section."""
@@ -1296,7 +1603,7 @@ def _surface_problems(v, shared):
     return p
 
 
-def install_config(v):
+def install_config(v, base=True):
     """Build BOTH candidate ladders, re-prove the structural floor on
     each, and only then swap every global at once. Returns [] on success
     or the refusal as loggable lines — NEVER installs partially: the
@@ -1317,6 +1624,13 @@ def install_config(v):
     for name, _, _, _ in _SHARED_SPEC:
         g[name] = v['shared'][name]
     g['SURFACES'] = candidates
+    # The BASE is the operator's tuning — their config file, or the
+    # compiled-in defaults. A profile overlay is NOT a base (base=False),
+    # because profile_values() derives from CONFIG_BASE every time and
+    # recording an offset ladder here would compound the offset on the
+    # next switch.
+    if base:
+        g['CONFIG_BASE'] = {scope: dict(d) for scope, d in v.items()}
     return []
 
 
@@ -1462,6 +1776,13 @@ def fresh_ctx(t):
         'watchdog_armed': False,
         'max_requested_at': None,
         'hint_pids': set(),        # engine-hint pids seen last tick
+        # THE ACTIVE PROFILE, and the ascent evidence it permits. Seeded
+        # to the default; main() applies the saved one before the first
+        # tick. 'ascent' caches PROFILES[profile]['ascent'] so the hot
+        # path is a set lookup rather than two dict walks.
+        'profile': DEFAULT_PROFILE,
+        'ascent': PROFILES[DEFAULT_PROFILE]['ascent'],
+        'power_applied': None,     # last (platform_profile, pp_mode) written
         # Since when the dock has been at maximum under sustained eGPU
         # load — the one cross-surface fact this daemon keeps, and it
         # raises the Ally's FLOOR and nothing else (see COUPLE_HOLD_S).
@@ -1863,9 +2184,23 @@ def govern_surface(ctx, surf, st, facts, t, floor_rung=None):
         st['backoff_k'] = 0
         st['backoff_capped_logged'] = False
 
-    # ---- UP. Immediate and unconditional, largest cause first. --------
+    # ---- UP. Immediate, largest cause first. --------------------------
+    # THE PROFILE GATES THREE OF THESE AND NONE OF THE OTHERS. Load, rate
+    # of rise and the engine hint are PRE-EMPTION — they spend fans
+    # before any temperature confirms anything — so a profile may decline
+    # them. An unreadable sensor, a ceiling excursion and a temperature
+    # above this rung's own bar are the SAFETY SWITCH: they are not in
+    # any ascent set, and they are never consulted against one.
+    #
+    # THE DESCENT GATE IS DELIBERATELY NOT PROFILED (see descent_gate,
+    # which blocks on load and rise in every profile). Refusing to step
+    # DOWN into a warming episode is conservatism, not eagerness: the
+    # worst it costs a passive box is that the ladder holds its rung
+    # instead of dropping one while the card is working. Making passive
+    # descend through load would be the one profiled change that could
+    # leave a surface quieter than its own evidence justifies.
     loaded, load_why = load_now(surf, facts)
-    if loaded:
+    if loaded and ASCENT_LOAD in ctx['ascent']:
         if st['rung'] != RUNG_TOP:
             # Load is a NEW thermal episode, not a thrown-back step — the
             # backoff it would inherit was evidence about an idle surface
@@ -1889,7 +2224,8 @@ def govern_surface(ctx, surf, st, facts, t, floor_rung=None):
         if st['rung'] != RUNG_TOP:
             _thrown_back(ctx, surf, st, t, RUNG_TOP, excursion)
         return
-    rise_why = rising_fast(surf, st, t)
+    rise_why = (rising_fast(surf, st, t)
+                if ASCENT_RISE in ctx['ascent'] else '')
     if rise_why:
         if st['rung'] != RUNG_TOP:
             # Arriving heat is a new episode too — and the whole point of
@@ -1945,10 +2281,15 @@ def govern_surface(ctx, surf, st, facts, t, floor_rung=None):
     # on either. ctx['hint_pids'] is therefore cleared by the surface
     # governed LAST, so both see the same set of fresh pids on the tick
     # a pid appears.
+    # The pid bookkeeping runs in EVERY profile, including those where
+    # the hint is not permitted: ctx['hint_pids'] must track reality, or
+    # switching into the inference profile would fire the hint for every
+    # engine that was already resident before the switch.
     fresh = set(engines) - ctx['hint_pids']
     if surf['key'] == GOVERN_ORDER[-1]:
         ctx['hint_pids'] = set(engines)
-    if fresh and st['rung'] > PREPOSITION_RUNG:
+    if fresh and ASCENT_HINT in ctx['ascent'] \
+            and st['rung'] > PREPOSITION_RUNG:
         _record_step(ctx, surf, st, t, PREPOSITION_RUNG,
                      f'engine hint: pid(s) '
                      f'{", ".join(str(p) for p in sorted(fresh))} appeared '
@@ -2536,6 +2877,34 @@ def dock_close(state):
         state['fd'] = None
 
 
+def apply_power(ctx):
+    """Assert the active profile's two power levers. (ok_apu, ok_egpu).
+
+    RE-ASSERTED EVERY TICK, for the same reason the curves are: anything
+    else on this box can move them, and a profile that silently stopped
+    applying would make `status` a lie. Logged only when the pair
+    CHANGES, so a steady profile costs no journal.
+
+    A failed eGPU write is normal rather than an error — the dock may be
+    detached, in which case there is no card to set a mode on.
+    """
+    p = PROFILES[ctx['profile']]
+    want = (p['platform_profile'], p['pp_mode'])
+    ok_apu = write('/sys/firmware/acpi/platform_profile',
+                   p['platform_profile'])
+    ok_gpu = write(f'{PCI_ROOT}/{EGPU_PCI}/pp_power_profile_mode',
+                   str(p['pp_mode']))
+    if ctx['power_applied'] != want:
+        ctx['power_applied'] = want
+        ctx['dirty'] = True
+        log(f"power[{ctx['profile']}]: platform_profile="
+            f"{p['platform_profile']}"
+            f"{'' if ok_apu else ' (REFUSED)'}, "
+            f"eGPU pp_power_profile_mode={p['pp_mode']} ({p['pp_name']})"
+            f"{'' if ok_gpu else ' (not applied - dock detached?)'}")
+    return ok_apu, ok_gpu
+
+
 def apply_surfaces(ctx, state):
     """Assert each ladder's CURRENT rung on its own hardware, and record
     what came back. The two paths genuinely differ — an hwmon write per
@@ -2588,7 +2957,8 @@ def listen():
         os.chown(SOCKET_PATH, 0, gid)
         os.chmod(SOCKET_PATH, SOCKET_MODE)
         log(f'socket: {SOCKET_PATH} root:{SOCKET_GROUP} '
-            f'{oct(SOCKET_MODE)} — verbs: status, mode max, mode quiet')
+            f'{oct(SOCKET_MODE)} — verbs: status, mode max, mode quiet, '
+            f'{", ".join(sorted(PROFILE_VERBS))}')
     except (KeyError, OSError) as e:
         os.chmod(SOCKET_PATH, 0o600)
         log(f'socket: group {SOCKET_GROUP!r} unavailable ({e}) — socket left '
@@ -2691,8 +3061,48 @@ def handle(verb, ctx):
             f'{rung_summary(ctx)}')
         return {'ok': True, 'mode': mode_label(ctx), 'reason': reason,
                 **facts}
+    if verb in PROFILE_VERBS:
+        # A CLOSED ENUM, not a parameter: four exact strings, each naming
+        # a tuning this daemon already compiled in and already proved at
+        # import. `profile passive 3` falls through to unknown, so there
+        # is still nothing here to validate.
+        #
+        # NOT INTERLOCKED, deliberately, and this is the one place where
+        # that needs saying. `mode quiet` is interlocked because it
+        # releases the operator's PIN and lets the ladder leave the top
+        # on a machine somebody may have just loaded. A profile switch
+        # does not move a rung: it swaps the tuning and lets the SAME
+        # gates run against it on the next tick. Passive cannot strand a
+        # hot card, because an unreadable sensor, a ceiling excursion and
+        # a temperature above the current rung's bar are not in any
+        # profile's ascent set — so the worst a mistimed `profile
+        # passive` costs is that the fans answer temperature instead of
+        # anticipating load, which is what it says on the tin.
+        name = PROFILE_VERBS[verb]
+        if name == ctx['profile']:
+            return {'ok': True, 'note': 'already active', **profile_status(ctx),
+                    'mode': mode_label(ctx)}
+        previous = ctx['profile']
+        problems = apply_profile(ctx, name)
+        if problems:
+            log(f'socket: profile {name} REFUSED — {len(problems)} '
+                f'problem(s); {previous} still running:')
+            for pr in problems:
+                log(f'socket: profile {name} REFUSED:   {pr}')
+            return {'ok': False, 'refused': True,
+                    'reason': '; '.join(problems), **profile_status(ctx)}
+        save_profile(name)
+        p = PROFILES[name]
+        log(f'socket: profile {previous} -> {name} — {p["blurb"]}; '
+            f'ascent on {ascent_summary(name)}; ladder offset '
+            f'+{p["ladder_offset_c"]:.0f}C; platform_profile='
+            f'{p["platform_profile"]}; eGPU {p["pp_name"]}'
+            + ('; thermal-guard ARMED' if p['guard'] else ''))
+        return {'ok': True, 'previous': previous, **profile_status(ctx),
+                'mode': mode_label(ctx)}
     return {'ok': False, 'error': f'unknown verb {verb[:32]!r}',
-            'verbs': ['status', 'mode max', 'mode quiet']}
+            'verbs': (['status', 'mode max', 'mode quiet']
+                      + sorted(PROFILE_VERBS))}
 
 def surface_status(ctx, surf, st, facts, quiet, t, floor_rung=None):
     """One ladder made legible: where it is, what holds its next step
@@ -2819,6 +3229,11 @@ def status(ctx):
         'couple_hold_required_s': COUPLE_HOLD_S,
         'watchdog_armed': ctx['watchdog_armed'],
         'watchdog_s': SPINUP_WATCHDOG_S,
+        # THE ACTIVE PROFILE, including the guard's thresholds. This is
+        # the ONLY place those numbers are published, so thermal-guard.sh
+        # reads its calibration from the same process that owns the fans
+        # instead of carrying a second copy that can drift from this one.
+        **profile_status(ctx),
         **facts,
     }
 
@@ -2915,10 +3330,25 @@ def main():
     # first curve applied is already the operator's — and logged first,
     # so every number the banner prints is traceable to its source.
     init_config()
+    # THE PROFILE, resolved before the first curve is asserted so the
+    # banner prints the tuning that is actually running.
+    saved, why = load_saved_profile()
     state = {'fd': None, 'dev': None}
     # Boot state: top of the ladder, unpinned — full cooling now, automatic
     # descent as soon as the gates pass. See fresh_ctx for why.
     ctx = fresh_ctx(now())
+    # A refusal here is not fatal: DEFAULT_PROFILE is the compiled-in
+    # ladder, which built at import before any hardware was touched.
+    refusal = apply_profile(ctx, saved)
+    if refusal:
+        log(f'PROFILE REFUSED: {saved} — {len(refusal)} problem(s); running '
+            f'{DEFAULT_PROFILE} instead:')
+        for pr in refusal:
+            log(f'PROFILE REFUSED:   {pr}')
+        apply_profile(ctx, DEFAULT_PROFILE)
+    else:
+        log(f'profile: {why} — {PROFILES[ctx["profile"]]["blurb"]}; '
+            f'ascent on {ascent_summary(ctx["profile"])}')
 
     def bye(*_):
         # Both fans released, not just the dock (F3). Releasing one and
@@ -2939,8 +3369,10 @@ def main():
         log(line)
     tick = 0
     while True:
-        # profile: performance also moves throttle_thermal_policy to 1
-        write('/sys/firmware/acpi/platform_profile', 'performance')
+        # The ACTIVE PROFILE's power levers, re-asserted like the curves.
+        # platform_profile=performance also moves throttle_thermal_policy
+        # to 1; the quiet and balanced choices move it back.
+        apply_power(ctx)
         # eGPU must stay out of D3cold or its sensors and fan go away — and
         # the interlock is built on those sensors, so this is asserted at
         # every rung. A passive card whose thermometer has been suspended

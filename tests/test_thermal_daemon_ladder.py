@@ -147,7 +147,8 @@ class Sim:
     and readable. Records every rung transition on each ladder as
     (t, from, to)."""
 
-    def __init__(self, daemon, surface="dock", t0=0.0, dt=10.0):
+    def __init__(self, daemon, surface="dock", t0=0.0, dt=10.0,
+                 profile=None):
         self.d = daemon
         self.key = surface
         self.surf = daemon.SURFACES[surface]
@@ -155,6 +156,17 @@ class Sim:
         self.t = t0
         self.dt = dt
         self.ctx = daemon.fresh_ctx(t0)
+        # EVERY SCENARIO IN THIS FILE RUNS IN THE INFERENCE PROFILE unless
+        # it says otherwise, and that is not an arbitrary default: the
+        # inference profile IS the tuning this suite was written against
+        # — all three pre-emption signals permitted (rise, load, engine
+        # hint) and ladder_offset_c 0.0, i.e. the measured ladder
+        # unshifted. So these tests go on asserting exactly the behaviour
+        # they were written to pin, and the per-profile differences get
+        # their own tests rather than silently editing these.
+        self.profile = profile or daemon.PROFILE_INFERENCE
+        self.ctx["profile"] = self.profile
+        self.ctx["ascent"] = daemon.PROFILES[self.profile]["ascent"]
         self.transitions = []
         self.other_transitions = []
 

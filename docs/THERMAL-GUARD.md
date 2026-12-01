@@ -123,16 +123,52 @@ and someone who has only ever seen the junction figure will read a correct
 **Record paused time separately from elapsed.** A turn that took 40 s because it
 waited 20 s must say so, or every later performance comparison is polluted.
 
+## Armed by the inference profile, and by nothing else
+
+`thermal-guard.sh` asks the daemon which profile is active (`status` over the
+control socket) and behaves accordingly:
+
+| active profile | behaviour |
+|---|---|
+| `inference` | guards, on the thresholds the daemon publishes |
+| anything else | runs the job **UNGUARDED**, announced in a loud banner |
+| daemon unreachable | guards anyway, on its compiled-in fallbacks, loudly |
+
+A game is a sustained moderate load with a slow thermal ramp; pausing it
+mid-frame was never what this tool was for. Inference is the workload that
+both needs the throttle and tolerates being paused.
+
+`--force`, or any explicit threshold flag, guards regardless of profile.
+
+**The thresholds live in the daemon**, as `GUARD_INFERENCE`, and are published
+by `status`. The script's own constants are fallbacks for an unreachable
+daemon only, and `tests/test_guard_calibration_agreement.py` holds the two
+identical — two copies of a calibration, one of them silently stale, is the
+failure this project has already had once.
+
+> **Calibration.** Pause at **edge 80 °C**, resume at **70 °C**, junction
+> ceiling 95 °C. These are derived in FINDINGS §18. The earlier 58/48 sat
+> *below* this card's measured healthy peak (edge 68 °C with the fans working)
+> and paused 11 of 12 scored turns of a real run — it was interrupting healthy
+> work, not catching excursions.
+
 ## Failure modes to handle
 
-- **No sensor** → guard disabled, and it must **say so** in readiness. Never
-  fail open silently.
-- **Sensor disappears mid-run** (dock unplugged, runtime suspend) → degrade to
-  disabled after a few failed reads, log once, do not kill the work. A sensor
-  that vanishes *mid-pause* must release the wait rather than block on a number
-  nobody can read.
+- **No sensor** → **refuse to start** (`exit 2`). A tool whose only purpose is
+  guarding must not run a job with no guard; it fails **closed**, and says why.
+- **Sensor disappears mid-run** (dock unplugged, runtime suspend) → after three
+  failed reads, `CONT` then `TERM` the process group and stop. The daemon
+  independently forces every fan to maximum on an unreadable sensor, in every
+  profile, so the *cooling* side is covered either way — what fails closed here
+  is the claim to be throttling.
 - **Runtime PM** → an idle device may drop to D3cold and return `EBUSY` on every
   attribute, which reads exactly like a dead sensor. Pin `power/control = on`.
+
+> **This section changed on 2026-12-01.** It previously prescribed "degrade to
+> disabled after a few failed reads, log once, do not kill the work", while the
+> deployed script had been patched to fail closed on 2026-10-14 and the repo
+> still shipped the fail-open version — three behaviours, none of them
+> agreeing. Fail-closed is now the single answer in all three places.
 
 ## Keep an external watchdog anyway
 

@@ -63,7 +63,7 @@ done
 
 # --- platform tools ---------------------------------------------------------
 install -d -m 0755 /usr/local/lib/ally-platform
-for f in gpu_resolve.sh gpu-watch.sh thermal-guard.sh \
+for f in ally-platform gpu_resolve.sh gpu-watch.sh thermal-guard.sh \
          xgm-fan.py xgm-fan-hold.py xgm-fan-probe.py \
          egpu-status.sh egpu-wait.sh egpu-enable.sh; do
   [ -e "$HERE/bin/$f" ] || { warn "missing bin/$f — skipped"; continue; }
