@@ -49,16 +49,69 @@ if [ -S "$SOCK" ]; then
 import socket, sys, json
 s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); s.settimeout(5)
 s.connect(sys.argv[1]); s.sendall(b'status\n')
-d = json.loads(s.recv(65536).decode())
+# READ TO THE NEWLINE. One recv() was enough when the reply was small; the
+# payload has since grown (profiles, the guard thresholds, the levers) and
+# a short read would fail here as a corrupt reply rather than a long one.
+buf = b''
+while not buf.endswith(b'\n'):
+    chunk = s.recv(65536)
+    if not chunk:
+        break
+    buf += chunk
+d = json.loads(buf.decode())
 assert d.get('ok') is True
 for k in ('ally', 'dock'):
     su = d['surfaces'][k]
     extra = f"pwm={d['dock_applied_pwm']}" if k == 'dock' else f"cpu={d['cpu_fan_rpm']}rpm"
     print(f"       {k}: rung={su['rung']}/{su['rung_count']} {extra} {su['temp_c']}C")
 print(f"       dock_attached={d['dock_attached']} verify_failed={d['verify_failed']}")
+prof = d.get('profile')
+if prof:
+    print(f"       profile={prof} ascent=({d.get('profile_ascent_summary')})"
+          f" guard_armed={d.get('guard_armed')}")
+    if d.get('power_levers_agree') is False:
+        print(f"       LEVERS DISAGREE: asked {d.get('platform_profile')}/"
+              f"{d.get('pp_power_profile_mode')}, hardware has "
+              f"{d.get('platform_profile_actual')}/"
+              f"{d.get('pp_power_profile_mode_actual')}")
+        sys.exit(3)
+else:
+    print('       profile=NOT REPORTED (daemon predates profiles)')
+    sys.exit(4)
 PY
-  then P "socket answers 'status'"
-  else S "socket present but unreadable — are you in the socket group? (re-login)"
+  then P "socket answers 'status' and reports its profile"
+  else
+    rc=$?
+    case "$rc" in
+      3) F "the power levers DISAGREE with the active profile — see above" ;;
+      4) F "daemon does not report a profile — stale build, reinstall stage 40" ;;
+      *) S "socket present but unreadable — are you in the socket group? (re-login)" ;;
+    esac
+  fi
+
+  # The profile vocabulary, exercised rather than assumed.
+  if python3 - "$SOCK" <<'PY' 2>/dev/null
+import socket, sys, json
+def ask(verb):
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); s.settimeout(5)
+    s.connect(sys.argv[1]); s.sendall(verb.encode())
+    buf = b''
+    while not buf.endswith(b'\n'):
+        c = s.recv(65536)
+        if not c:
+            break
+        buf += c
+    return json.loads(buf.decode())
+# A decorated verb must be refused: the vocabulary is closed.
+bad = ask('profile passive 3')
+assert bad.get('ok') is False and 'unknown verb' in bad.get('error', '')
+verbs = bad.get('verbs') or []
+for name in ('passive', 'balanced', 'aggressive', 'inference'):
+    assert f'profile {name}' in verbs, name
+print('       verbs: ' + ', '.join(v for v in verbs if v.startswith('profile')))
+PY
+  then P "all four profile verbs offered; a decorated verb is refused"
+  else S "could not exercise the profile verbs (socket group?)"
   fi
 else
   F "no control socket at $SOCK"
@@ -95,11 +148,27 @@ done
 
 # --- tools ------------------------------------------------------------------
 printf '\nTools\n'
-for t in gpu_resolve.sh egpu-status.sh egpu-wait.sh thermal-guard.sh; do
+for t in ally-platform gpu_resolve.sh egpu-status.sh egpu-wait.sh thermal-guard.sh; do
   command -v "$t" >/dev/null 2>&1 && P "$t on PATH" || F "$t not installed"
 done
-[ -e /usr/local/lib/ally-platform/gpu_roles.py ] \
-  && P "gpu_roles.py installed" || F "gpu_roles.py missing"
+for m in gpu_roles.py ally_status.py ally_display.py; do
+  [ -e "/usr/local/lib/ally-platform/$m" ] \
+    && P "$m installed" || F "$m missing from /usr/local/lib/ally-platform"
+done
+# The dock is parked on a clean stop; without this the dock loses power
+# underneath an enumerated card.
+if systemctl cat egpu-enable.service 2>/dev/null | grep -q '^ExecStop='; then
+  P "egpu-enable.service parks the dock on clean shutdown (ExecStop)"
+else
+  F "egpu-enable.service has no ExecStop — reinstall stage 45"
+fi
+# A missing state dir is not a failure: the daemon creates it on the first
+# profile change and runs the default until then.
+if [ -f /var/lib/ally-platform/profile ]; then
+  P "saved profile: $(cat /var/lib/ally-platform/profile 2>/dev/null || echo '?')"
+else
+  S "no saved profile yet — the daemon runs its default until one is set"
+fi
 for r in /etc/udev/rules.d/99-ally-egpu-fans.rules /etc/udev/rules.d/99-glados-egpu-fans.rules; do
   [ -e "$r" ] && F "legacy udev hotplug rule still present: $r" || true
 done

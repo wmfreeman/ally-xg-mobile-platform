@@ -73,9 +73,22 @@ def main():
         print(f"{B}PROFILE{R}  {prof}  {D}{d.get('profile_blurb', '')}{R}")
         print(f"         pre-empts on: "
               f"{d.get('profile_ascent_summary', '?')}")
-        print(f"         APU platform_profile="
-              f"{d.get('platform_profile', '?')}"
+        apu_want = d.get("platform_profile", "?")
+        apu_got = d.get("platform_profile_actual")
+        mode_want = d.get("pp_power_profile_mode")
+        mode_got = d.get("pp_power_profile_mode_actual")
+        agree = d.get("power_levers_agree")
+        print(f"         APU platform_profile={apu_want}"
               f"   eGPU {d.get('pp_power_profile_name', '?')}")
+        if agree is False:
+            # The hardware does not hold what the profile asked for. Say
+            # so loudly: reporting the request as though it were the state
+            # is the fiction this column exists to prevent.
+            print(f"         {YEL}LEVERS DISAGREE{R} - hardware has"
+                  f" platform_profile={apu_got}, pp mode={mode_got}")
+        elif agree is None:
+            print(f"         {D}(this daemon does not read the levers"
+                  f" back){R}")
         guard = d.get("guard")
         if guard:
             print(f"         guard ARMED - pause edge "

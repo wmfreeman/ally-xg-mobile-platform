@@ -1370,12 +1370,49 @@ def save_profile(name):
         return False
 
 
+def read_power_levers():
+    """(platform_profile, pp_mode) as the HARDWARE now has them, or None.
+
+    THE SAME RULE THE FANS ALREADY FOLLOW. The dock's curve is never
+    trusted from the request — it is read back every tick and the ladder
+    escalates when the fan disobeys. The power levers had no such check:
+    `status` reported them straight out of the PROFILES table, so a write
+    that silently failed would have been reported as applied forever.
+    That is the identical fiction FINDINGS s19 caught in the slot park,
+    where a tool printed "power=0" for an attribute that still read 1.
+
+    A None eGPU mode is NOT disagreement: the dock may be detached, in
+    which case there is no card to hold a mode.
+    """
+    apu = None
+    try:
+        with open('/sys/firmware/acpi/platform_profile') as f:
+            apu = f.read().strip() or None
+    except OSError:
+        pass
+    mode = None
+    try:
+        with open(f'{PCI_ROOT}/{EGPU_PCI}/pp_power_profile_mode') as f:
+            for line in f:
+                tok = line.split()
+                # "  1 3D_FULL_SCREEN*:" — the ACTIVE row. The per-clock
+                # sub-rows begin "0(  GFXCLK)", whose first token is not
+                # all digits, so they cannot match.
+                if len(tok) >= 2 and tok[0].isdigit() and '*' in tok[1]:
+                    mode = int(tok[0])
+                    break
+    except OSError:
+        pass
+    return apu, mode
+
+
 def profile_status(ctx):
     """What `status` says about the profile, in one place so the socket
     and the guard read the SAME numbers. The guard's thresholds are
     reported here and nowhere else: one copy of the calibration."""
     name = ctx['profile']
     p = PROFILES[name]
+    _apu_now, _mode_now = read_power_levers()
     return {
         'profile': name,
         'profiles': list(PROFILE_KEYS),
@@ -1383,9 +1420,17 @@ def profile_status(ctx):
         'profile_ascent': sorted(p['ascent']),
         'profile_ascent_summary': ascent_summary(name),
         'ladder_offset_c': p['ladder_offset_c'],
+        # INTENDED (what the profile asks for) and ACTUAL (what the
+        # hardware has). They are reported separately on purpose: a
+        # single field would have to choose which one to lie about.
         'platform_profile': p['platform_profile'],
         'pp_power_profile_mode': p['pp_mode'],
         'pp_power_profile_name': p['pp_name'],
+        'platform_profile_actual': _apu_now,
+        'pp_power_profile_mode_actual': _mode_now,
+        'power_levers_agree': (
+            _apu_now == p['platform_profile']
+            and (_mode_now is None or _mode_now == p['pp_mode'])),
         'guard_armed': p['guard'] is not None,
         'guard': dict(p['guard']) if p['guard'] else None,
     }
@@ -2902,8 +2947,13 @@ def apply_power(ctx):
                    p['platform_profile'])
     ok_gpu = write(f'{PCI_ROOT}/{EGPU_PCI}/pp_power_profile_mode',
                    str(p['pp_mode']))
-    if ctx['power_applied'] != want:
-        ctx['power_applied'] = want
+    # RECORD THE OUTCOME, NOT THE INTENT. Keying the log on `want` alone
+    # meant a lever that failed was assumed applied for the rest of the
+    # run and never re-logged when it recovered. The outcome tuple also
+    # makes a dock detach and a dock return each one legible line.
+    state = (want, ok_apu, ok_gpu)
+    if ctx['power_applied'] != state:
+        ctx['power_applied'] = state
         ctx['dirty'] = True
         log(f"power[{ctx['profile']}]: platform_profile="
             f"{p['platform_profile']}"

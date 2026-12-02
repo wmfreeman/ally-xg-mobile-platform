@@ -345,6 +345,74 @@ def test_the_guard_ceiling_stays_under_the_cards_own_limit(daemon):
     assert HEALTHY_PEAK_JUNCTION_C < g["ceiling_junction_c"] < CARD_CRIT_C
 
 
+def test_status_reports_the_levers_it_READ_not_only_the_ones_it_ASKED_FOR(
+        daemon, monkeypatch):
+    """The fans are never trusted from the request - the dock's curve is
+    read back every tick. The power levers had no such check, so a write
+    that silently failed would have been reported as applied forever.
+    That is the same fiction s19 caught in the slot park."""
+    ctx = in_profile(daemon, "inference")   # wants performance / mode 5
+    monkeypatch.setattr(daemon, "read_power_levers",
+                        lambda: ("performance", 5))
+    got = daemon.profile_status(ctx)
+    assert got["platform_profile"] == "performance"      # intended
+    assert got["platform_profile_actual"] == "performance"
+    assert got["pp_power_profile_mode_actual"] == 5
+    assert got["power_levers_agree"] is True
+
+
+def test_a_lever_the_hardware_did_not_take_is_reported_as_disagreement(
+        daemon, monkeypatch):
+    ctx = in_profile(daemon, "inference")
+    monkeypatch.setattr(daemon, "read_power_levers", lambda: ("quiet", 2))
+    got = daemon.profile_status(ctx)
+    assert got["platform_profile"] == "performance"      # what we asked
+    assert got["platform_profile_actual"] == "quiet"     # what it has
+    assert got["power_levers_agree"] is False
+
+
+def test_a_detached_dock_is_not_a_disagreement(daemon, monkeypatch):
+    """A None eGPU mode means there is no card to hold one - which is a
+    missing card, not a failed write."""
+    ctx = in_profile(daemon, "inference")
+    monkeypatch.setattr(daemon, "read_power_levers",
+                        lambda: ("performance", None))
+    assert daemon.profile_status(ctx)["power_levers_agree"] is True
+
+
+def test_apply_power_records_the_outcome_not_the_intent(daemon, monkeypatch):
+    """A failed lever must be re-logged when it recovers, so the recorded
+    state has to carry whether each write actually worked."""
+    ctx = in_profile(daemon, "aggressive")
+    monkeypatch.setattr(daemon, "write", lambda path, val: False)
+    daemon.apply_power(ctx)
+    failed = ctx["power_applied"]
+    assert failed is not None and failed[1] is False and failed[2] is False
+    monkeypatch.setattr(daemon, "write", lambda path, val: True)
+    daemon.apply_power(ctx)
+    assert ctx["power_applied"] != failed, \
+        "recovery must change the recorded state, or it is never re-logged"
+    assert ctx["power_applied"][1] is True
+
+
+def test_read_power_levers_ignores_the_per_clock_subrows(daemon, tmp_path,
+                                                         monkeypatch):
+    """pp_power_profile_mode interleaves the profile rows with per-clock
+    sub-rows that also start with a digit. Only the profile row carries
+    the '*' in its NAME field."""
+    pci = tmp_path / "0000:03:00.0"
+    pci.mkdir()
+    (pci / "pp_power_profile_mode").write_text(
+        "PROFILE_INDEX(NAME) CLOCK_TYPE(NAME) FPS\n"
+        " 0 BOOTUP_DEFAULT :\n"
+        "                    0(       GFXCLK)       0       5\n"
+        " 5        COMPUTE*:\n"
+        "                    0(       GFXCLK)       0       5\n")
+    monkeypatch.setattr(daemon, "PCI_ROOT", str(tmp_path))
+    monkeypatch.setattr(daemon, "EGPU_PCI", "0000:03:00.0")
+    assert daemon.read_power_levers()[1] == 5
+
+
 def test_status_publishes_the_guard_thresholds_as_the_single_source(daemon):
     """thermal-guard.sh reads its calibration from here. If status stopped
     publishing it, the guard would need its own copy — which is exactly
