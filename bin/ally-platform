@@ -1,38 +1,61 @@
 #!/usr/bin/env bash
-# ally-platform — the one front door to this box's thermal and eGPU state.
+# ally-platform — the one front door to this box's thermal, eGPU and
+# display state.
 #
 # Everything here is a thin, legible wrapper over machinery that already
 # exists. It owns NO policy: the profiles, their curves and their power
-# levers live in the daemon, the PCIe gate lives in egpu-enable.sh, and
-# the throttle lives in thermal-guard.sh. This script's whole job is to
-# make them reachable without remembering four command lines.
+# levers live in the thermal daemon, the PCIe gate and the hotplug slot
+# live in egpu-enable.sh, and the inference throttle lives in
+# thermal-guard.sh. This script's job is to make them reachable without
+# remembering four command lines, and to poll honestly before it offers a
+# choice.
 #
 #   ally-platform                      interactive menu
-#   ally-platform status               what everything is doing
-#   ally-platform profile              which profile is active
-#   ally-platform profile <name>       passive|balanced|aggressive|inference
-#   ally-platform gpu status|on|off    the XG Mobile PCIe gate
+#   ally-platform status               temps, fans, power, clocks
+#   ally-platform profile [<name>]     passive|balanced|aggressive|inference
+#   ally-platform dock status|on|off   activate / deactivate the dock
+#   ally-platform display              poll external displays
 #   ally-platform guard -- <command>   run a job under the thermal guard
 #
 # WHO MAY DO WHAT. Switching a profile goes over the daemon's control
-# socket, which is root:<group> 0660 — so group membership is enough and
-# no sudo is involved. Opening or closing the PCIe gate writes a
-# root-owned sysfs attribute, so it re-runs itself under sudo.
+# socket, which is root:<group> 0660, so group membership is enough and no
+# sudo is involved. Activating or deactivating the dock writes root-owned
+# sysfs (the firmware gate and the hotplug slot), so it re-execs under
+# sudo.
 set -uo pipefail
 
 SOCK="${ALLY_SOCK:-/run/glados-thermal.sock}"
 UNIT="${UNIT_NAME:-glados-thermal}"
+EGPU_PCI="${EGPU_PCI:-0000:03:00.0}"
+IGPU_PCI="${IGPU_PCI:-0000:09:00.0}"
 PROFILES="passive balanced aggressive inference"
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
-b()   { printf '\033[1m%s\033[0m\n' "$*"; }
-dim() { printf '\033[2m%s\033[0m\n' "$*"; }
-warn(){ printf '\033[33m%s\033[0m\n' "$*" >&2; }
-err() { printf '\033[31m%s\033[0m\n' "$*" >&2; }
+b()    { printf '\033[1m%s\033[0m\n' "$*"; }
+dim()  { printf '\033[2m%s\033[0m\n' "$*"; }
+warn() { printf '\033[33m%s\033[0m\n' "$*" >&2; }
+err()  { printf '\033[31m%s\033[0m\n' "$*" >&2; }
+rule() { printf '\033[2m%s\033[0m\n' "----------------------------------------------------------"; }
 
+tool() { local t="$HERE/$1"; [ -x "$t" ] && printf '%s' "$t" || printf '%s' "$1"; }
+
+# The renderers live in real .py files, not inline strings: a single quote
+# in embedded Python closes the shell's own quoting, which cost three bugs
+# before they were pulled out. Repo layout first, then the installed path.
+LIBDIR="${ALLY_LIB:-}"
+if [ -z "$LIBDIR" ]; then
+  for d in "$HERE/../lib" /usr/local/lib/ally-platform; do
+    [ -f "$d/ally_status.py" ] && { LIBDIR="$(cd "$d" && pwd)"; break; }
+  done
+fi
+render() {
+  local f="$LIBDIR/$1"
+  [ -f "$f" ] || { err "missing renderer: $1"; dim "  looked in: ${LIBDIR:-<unset>}"; return 1; }
+  shift
+  EGPU_PCI="$EGPU_PCI" IGPU_PCI="$IGPU_PCI" python3 "$f" "$@"
+}
 have_socket() { [ -S "$SOCK" ]; }
 
-# Send one verb, print the raw JSON reply. Nothing here parses policy.
 say() {
   python3 -c '
 import json, socket, sys
@@ -54,7 +77,6 @@ sys.stdout.write(buf.decode())
 ' "$SOCK" "$1"
 }
 
-# Pull one field out of a status reply.
 field() {
   python3 -c '
 import json, sys
@@ -62,114 +84,35 @@ try:
     d = json.load(sys.stdin)
 except Exception:
     sys.exit(1)
-for key in sys.argv[1:]:
-    d = (d or {}).get(key) if isinstance(d, dict) else None
+for k in sys.argv[1:]:
+    d = (d or {}).get(k) if isinstance(d, dict) else None
 print("" if d is None else d)
 ' "$@"
 }
 
 require_socket() {
-  if ! have_socket; then
-    err "no control socket at $SOCK"
-    dim "  is the daemon running?   systemctl status $UNIT"
-    return 1
-  fi
-  if ! id -nG | tr ' ' '\n' | grep -qx "$(stat -c %G "$SOCK" 2>/dev/null)"; then
-    warn "you are not in the socket's group ($(stat -c %G "$SOCK")) — the"
-    warn "daemon will refuse to move anything. Log out and back in if you"
-    warn "were only just added."
-  fi
-  return 0
+  have_socket && return 0
+  err "no control socket at $SOCK"
+  dim "  is the daemon running?   systemctl status $UNIT"
+  return 1
 }
 
-# ---------------------------------------------------------------- status ----
+# ============================================================ 4) STATUS ====
 cmd_status() {
   require_socket || return 1
-  say status | python3 -c '
-import json, sys
-d = json.load(sys.stdin)
-if not d.get("ok"):
-    print("daemon refused:", d.get("error"))
-    sys.exit(1)
-
-B, R, D = "\033[1m", "\033[0m", "\033[2m"
-RED = "\033[31m"
-
-prof   = d.get("profile", "?")
-blurb  = d.get("profile_blurb", "")
-ascent = d.get("profile_ascent_summary", "?")
-apu    = d.get("platform_profile", "?")
-ppname = d.get("pp_power_profile_name", "?")
-ppmode = d.get("pp_power_profile_mode", "?")
-off    = d.get("ladder_offset_c") or 0.0
-
-print(f"{B}profile{R}   {prof}  {D}{blurb}{R}")
-print(f"           pre-empts on: {ascent}")
-print(f"           APU platform_profile={apu}   eGPU {ppname} (mode {ppmode})")
-if off:
-    print(f"           ladder thresholds shifted +{off:.0f}C (quieter)")
-
-g = d.get("guard")
-if g:
-    pa = g["pause_edge_c"]
-    re_ = g["resume_edge_c"]
-    ce = g["ceiling_junction_c"]
-    print(f"{B}guard{R}     ARMED - pause edge {pa:.0f}C, resume {re_:.0f}C, "
-          f"junction ceiling {ce:.0f}C")
-else:
-    print(f"{B}guard{R}     not armed {D}(only the inference profile arms it){R}")
-
-print()
-for key in ("ally", "dock"):
-    srf = (d.get("surfaces") or {}).get(key)
-    if not srf:
-        continue
-    rung  = srf["rung"]
-    top   = srf["rung_count"] - 1
-    tname = srf["temp_name"]
-    tval  = srf["temp_c"]
-    label = srf["label"]
-    why   = srf["descent_blocked_by"]
-    print(f"{B}{key:<9}{R}rung {rung}/{top}  {tname} {tval}C  {D}{label}{R}")
-    print(f"           {why}")
-
-print()
-attached = "attached" if d.get("dock_attached") else "DETACHED"
-edge = d.get("edge_c")
-junc = d.get("junction_c")
-watt = d.get("power_w")
-busy = d.get("busy_pct")
-print(f"{B}eGPU{R}      {attached}   edge {edge}C  junction {junc}C  "
-      f"{watt}W  {busy}% busy")
-
-cpu = d.get("cpu_fan_rpm")
-gpu = d.get("gpu_fan_rpm")
-pwm = d.get("dock_applied_pwm")
-print(f"{B}fans{R}      cpu {cpu} rpm, gpu {gpu} rpm, dock pwm {pwm}")
-
-vf = d.get("verify_failed")
-state = f"{RED}{vf}{R}" if vf else "all channels obeying"
-print(f"{B}verify{R}    {state}")
-if d.get("pinned"):
-    print(f"{B}pinned{R}    at maximum by an operator request (mode max)")
-'
+  say status | render ally_status.py
 }
 
-# --------------------------------------------------------------- profile ----
+# ===================================================== 1) CHANGE PROFILE ===
 cmd_profile() {
   require_socket || return 1
   if [ $# -eq 0 ]; then
-    local now
-    now=$(say status | field profile)
-    if [ -n "$now" ]; then
-      printf '%s\n' "$now"
-    else
-      err "the daemon reports no profile"
-      dim "  it predates them; install the current build:"
-      dim "    sudo ./install.sh --only 40"
-      return 1
-    fi
-    return 0
+    local now; now=$(say status | field profile)
+    if [ -n "$now" ]; then printf '%s\n' "$now"; return 0; fi
+    err "the daemon reports no profile"
+    dim "  it predates them; install the current build:"
+    dim "    sudo ./install.sh --only 40"
+    return 1
   fi
   local want="$1"
   if ! printf '%s\n' $PROFILES | grep -qx "$want"; then
@@ -190,100 +133,199 @@ ppname = d.get("pp_power_profile_name", "?")
 print(f"  {blurb}")
 print(f"  pre-empts on: {ascent}")
 print(f"  APU {apu}, eGPU {ppname}")
-print("  thermal-guard ARMED" if d.get("guard_armed")
-      else "  thermal-guard not armed")
+print("  thermal-guard ARMED - inference work will be paused when hot"
+      if d.get("guard_armed") else "  thermal-guard not armed")
 '
   else
-    # `reason` is a refused-but-known verb; `error` is an unknown one,
-    # which is what a daemon too old to have profiles answers with.
     local why
     why=$(printf '%s' "$reply" | field reason)
     [ -n "$why" ] || why=$(printf '%s' "$reply" | field error)
     err "refused: ${why:-the daemon gave no reason}"
     case "$why" in
       *"unknown verb"*)
-        dim "  this daemon does not have profiles — it predates them."
+        dim "  this daemon predates profiles."
         dim "  install the current build:  sudo ./install.sh --only 40" ;;
     esac
     return 1
   fi
 }
 
-# ------------------------------------------------------------------- gpu ----
-# The gate is a root-owned sysfs attribute, so these re-exec under sudo.
-cmd_gpu() {
-  local action="${1:-status}"
-  local tool="$HERE/egpu-enable.sh"
-  [ -x "$tool" ] || tool="egpu-enable.sh"
+menu_profile() {
+  local now="?"
+  have_socket && now=$(say status | field profile)
+  printf '\n'; b "Change Profile"; dim "active: ${now:-unknown}"; rule
+  echo "  1) Passive       quietest; fans answer temperature only"
+  echo "  2) Balanced      general desktop  (default)"
+  echo "  3) Aggressive    gaming and heavy desktop"
+  echo "  4) Inference     engine hint + thermal guard armed"
+  echo "  0) back"
+  printf '\nchoice: '
+  local c; read -r c || return 0
+  case "$c" in
+    1) cmd_profile passive ;;
+    2) cmd_profile balanced ;;
+    3) cmd_profile aggressive ;;
+    4) cmd_profile inference ;;
+    0|'') return 0 ;;
+    *) err "no such choice: $c" ;;
+  esac
+}
+
+# ================================================ 2) ACTIVATE/DEACTIVATE ===
+dock_poll() {
+  "$(tool egpu-enable.sh)" --status 2>&1 | sed 's/^/  /'
+  if have_socket; then
+    local st busy engines
+    st=$(say status)
+    busy=$(printf '%s' "$st" | field busy_pct)
+    engines=$(printf '%s' "$st" | python3 -c '
+import json,sys
+try: print(len(json.load(sys.stdin).get("engine_pids") or []))
+except Exception: print(0)' 2>/dev/null)
+    printf '  in use         = %s%% busy, %s engine process(es)\n' \
+      "${busy:-?}" "${engines:-?}"
+  fi
+}
+
+cmd_dock() {
+  local action="${1:-status}" t; t=$(tool egpu-enable.sh)
   case "$action" in
-    status) "$tool" --status ;;
-    on)     sudo "$tool" ;;
+    status) dock_poll ;;
+    on)     sudo "$t" ;;
     off)
-      # REFUSE WHILE THE CARD IS WORKING. Closing the gate under a live
-      # workload takes the device out from under it.
       if have_socket; then
         local st busy engines
         st=$(say status)
         busy=$(printf '%s' "$st" | field busy_pct)
         engines=$(printf '%s' "$st" | python3 -c '
 import json,sys
-print(len(json.load(sys.stdin).get("engine_pids") or []))' 2>/dev/null || echo 0)
+try: print(len(json.load(sys.stdin).get("engine_pids") or []))
+except Exception: print(0)' 2>/dev/null)
         if [ "${busy:-0}" != "0" ] || [ "${engines:-0}" != "0" ]; then
           err "the eGPU is in use (${busy:-?}% busy, ${engines:-?} engine process(es))"
-          dim "  closing the gate now would pull the device out from under them"
-          dim "  re-run with:  ally-platform gpu off --force"
-          [ "${2:-}" = "--force" ] || return 1
-          warn "--force given; closing the gate anyway"
+          dim "  parking the slot now pulls the device out from under them"
+          if [ "${2:-}" != "--force" ]; then
+            dim "  re-run with:  ally-platform dock off --force"
+            return 1
+          fi
+          warn "--force given; deactivating anyway"
         fi
       fi
-      sudo "$tool" --disable ;;
-    *) err "gpu: expected status|on|off"; return 2 ;;
+      sudo "$t" --disable ;;
+    *) err "dock: expected status|on|off"; return 2 ;;
   esac
 }
 
-# ----------------------------------------------------------------- guard ----
-cmd_guard() {
-  local tool="$HERE/thermal-guard.sh"
-  [ -x "$tool" ] || tool="thermal-guard.sh"
-  [ $# -gt 0 ] || { err "guard: nothing to run"; dim "  ally-platform guard -- <command>"; return 2; }
-  "$tool" "$@"
+menu_dock() {
+  printf '\n'; b "Activate / Deactivate dock"; rule
+  dock_poll
+  rule
+  echo "  1) Activate    open the gate, power the slot, wait for the link"
+  echo "  2) Deactivate  park the slot, close the gate"
+  echo "  0) back"
+  printf '\nchoice: '
+  local c; read -r c || return 0
+  case "$c" in
+    1) cmd_dock on ;;
+    2) cmd_dock off ;;
+    0|'') return 0 ;;
+    *) err "no such choice: $c" ;;
+  esac
 }
 
-# ------------------------------------------------------------------ menu ----
+# ================================================= 3) EXTERNAL DISPLAYS ====
+# Which tool, if any, can actually set a layout. "Primary" and "extended"
+# are COMPOSITOR concepts: the kernel can set a mode on a connector, but
+# there is no such thing as a primary display without something managing
+# the desktop. On a headless box this reports what is attached and says
+# plainly that it cannot arrange it.
+display_backend() {
+  if [ -n "${WAYLAND_DISPLAY:-}" ]; then
+    command -v wlr-randr >/dev/null && { echo "wlr-randr"; return 0; }
+    command -v kscreen-doctor >/dev/null && { echo "kscreen-doctor"; return 0; }
+  fi
+  if [ -n "${DISPLAY:-}" ]; then
+    command -v xrandr >/dev/null && { echo "xrandr"; return 0; }
+  fi
+  echo "none"; return 1
+}
+
+display_poll() {
+  render ally_display.py
+}
+
+cmd_display() {
+  printf '\n'; b "External displays"; rule
+  display_poll
+  local backend; backend=$(display_backend) || true
+  if [ "$backend" = "none" ]; then
+    rule
+    warn "No display server is running, so no layout can be set."
+    dim "  session type : ${XDG_SESSION_TYPE:-unset}"
+    dim "  DISPLAY      : ${DISPLAY:-unset}"
+    dim "  WAYLAND_DISPLAY: ${WAYLAND_DISPLAY:-unset}"
+    dim ""
+    dim "  'Primary' and 'extended' are compositor concepts. Polling above"
+    dim "  is the kernel's own view and is accurate; arranging displays"
+    dim "  needs one of xrandr (X11), wlr-randr or kscreen-doctor"
+    dim "  (Wayland), or gamescope. None is installed."
+    return 1
+  fi
+  dim "  layout backend: $backend"
+  return 0
+}
+
+menu_display() {
+  cmd_display || return 0
+  local backend; backend=$(display_backend)
+  echo "  1) make a display Primary"
+  echo "  2) make a display Secondary (extended)"
+  echo "  0) back"
+  printf '\nchoice: '
+  local c; read -r c || return 0
+  case "$c" in
+    1|2) err "not implemented for backend '$backend' yet"
+         dim "  the poll above is accurate; the layout step lands with the"
+         dim "  compositor this box will actually run" ;;
+    0|'') return 0 ;;
+    *) err "no such choice: $c" ;;
+  esac
+}
+
+# ====================================================== guard passthrough ==
+cmd_guard() {
+  [ $# -gt 0 ] || { err "guard: nothing to run"; dim "  ally-platform guard -- <command>"; return 2; }
+  "$(tool thermal-guard.sh)" "$@"
+}
+
+# =================================================================== menu ==
 menu() {
   while :; do
-    printf '\n'
-    b "ally-xg-mobile-platform"
     local now="?" armed="" st=""
     if have_socket; then
       st=$(say status)
       now=$(printf '%s' "$st" | field profile)
       [ "$(printf '%s' "$st" | field guard_armed)" = "True" ] \
-        && armed=" (guard armed)"
+        && armed="  guard armed"
     fi
-    dim "active profile: ${now:-?}${armed}"
     printf '\n'
-    echo "  1) status — what every fan and sensor is doing"
-    echo "  2) profile: passive      quietest; temperature only"
-    echo "  3) profile: balanced     general desktop"
-    echo "  4) profile: aggressive   gaming and heavy desktop"
-    echo "  5) profile: inference    engine hint + thermal guard"
-    echo "  6) eGPU gate: status"
-    echo "  7) eGPU gate: ON"
-    echo "  8) eGPU gate: OFF"
-    echo "  q) quit"
+    b "ally-xg-mobile-platform"
+    dim "profile: ${now:-unknown}${armed}"
+    rule
+    echo "  1) Change Profile"
+    echo "  2) Activate / Deactivate dock"
+    echo "  3) Activate External Display"
+    echo "  4) Status"
+    echo "  0) quit"
     printf '\nchoice: '
     local c; read -r c || return 0
     case "$c" in
-      1) cmd_status ;;
-      2) cmd_profile passive ;;
-      3) cmd_profile balanced ;;
-      4) cmd_profile aggressive ;;
-      5) cmd_profile inference ;;
-      6) cmd_gpu status ;;
-      7) cmd_gpu on ;;
-      8) cmd_gpu off ;;
-      q|Q|'') return 0 ;;
+      1) menu_profile ;;
+      2) menu_dock ;;
+      3) menu_display ;;
+      4) cmd_status ;;
+      0|q|Q) return 0 ;;
+      '') return 0 ;;
       *) err "no such choice: $c" ;;
     esac
   done
@@ -293,8 +335,10 @@ case "${1:-}" in
   '')        menu ;;
   status)    shift; cmd_status "$@" ;;
   profile)   shift; cmd_profile "$@" ;;
-  gpu)       shift; cmd_gpu "$@" ;;
+  dock)      shift; cmd_dock "$@" ;;
+  gpu)       shift; cmd_dock "$@" ;;   # older name, kept working
+  display)   shift; cmd_display "$@" ;;
   guard)     shift; [ "${1:-}" = "--" ] && shift; cmd_guard -- "$@" ;;
-  -h|--help) sed -n '2,20p' "$0" | sed 's/^# \?//' ;;
-  *)         err "unknown command: $1"; sed -n '10,15p' "$0" | sed 's/^# \?//'; exit 2 ;;
+  -h|--help) sed -n '2,25p' "$0" | sed 's/^# \?//' ;;
+  *)         err "unknown command: $1"; sed -n '13,19p' "$0" | sed 's/^# \?//'; exit 2 ;;
 esac

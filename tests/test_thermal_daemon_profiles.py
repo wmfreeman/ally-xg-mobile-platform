@@ -412,5 +412,19 @@ def test_a_missing_saved_profile_runs_the_default(daemon, tmp_path,
                                                   monkeypatch):
     monkeypatch.setattr(daemon, "PROFILE_STATE", str(tmp_path / "absent"))
     name, why = daemon.load_saved_profile()
-    assert name == daemon.DEFAULT_PROFILE == "aggressive"
+    assert name == daemon.DEFAULT_PROFILE == "balanced"
     assert "no saved profile" in why
+
+
+def test_the_default_profile_still_answers_temperature(daemon):
+    """Whatever the default is, it must carry the safety switch — which
+    it does by construction, since the switch is in no ascent set. This
+    pins the weaker claim that the default is a REAL profile and that
+    booting into it leaves the full fan range available."""
+    assert daemon.DEFAULT_PROFILE in daemon.PROFILE_KEYS
+    ctx = in_profile(daemon, daemon.DEFAULT_PROFILE)
+    for key in daemon.SURFACE_KEYS:
+        assert ctx["surfaces"][key]["rung"] == daemon.RUNG_TOP, \
+            "every surface boots at full cooling regardless of profile"
+        surf = daemon.SURFACES[key]
+        assert surf["ladder"][daemon.RUNG_TOP] == list(daemon.MAX_CURVE)

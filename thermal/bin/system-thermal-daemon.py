@@ -1153,9 +1153,17 @@ PROFILE_AGGRESSIVE, PROFILE_INFERENCE = 'aggressive', 'inference'
 PROFILE_KEYS = (PROFILE_PASSIVE, PROFILE_BALANCED,
                 PROFILE_AGGRESSIVE, PROFILE_INFERENCE)
 
-#: What a host with no saved profile runs. Aggressive, not passive: an
-#: unknown machine gets the eager tuning until somebody says otherwise.
-DEFAULT_PROFILE = PROFILE_AGGRESSIVE
+#: What a host with no saved profile runs. BALANCED (operator, 2026-12-02):
+#: this box is a general-purpose machine first — desktop, gaming, and
+#: inference only when asked — so the default pre-empts on a fast rise but
+#: not on mere load, and the APU sits at platform_profile=balanced.
+#:
+#: SAFE AS A DEFAULT because the default is not what protects the card.
+#: Every surface still BOOTS at rung 0 (full cooling, unpinned) whatever
+#: the profile, and the safety switch — unreadable sensor, ceiling
+#: excursion, temperature over the current rung's bar — is in no profile's
+#: ascent set. What a quieter default costs is anticipation, not response.
+DEFAULT_PROFILE = PROFILE_BALANCED
 
 #: THE INFERENCE GUARD'S THRESHOLDS — recalibrated 2026-12-01.
 #:

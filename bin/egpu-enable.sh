@@ -22,9 +22,34 @@
 # re-runs enumeration over links that are already up; it cannot train a link
 # the firmware is holding down. The gate is the lever, not the rescan.
 #
-#   sudo egpu-enable.sh              enable and wait (default 60s)
-#   sudo egpu-enable.sh --status     report the gate, change nothing
-#   sudo egpu-enable.sh --disable    close the gate
+# THERE ARE TWO LEVERS, NOT ONE. The firmware gate above decides whether the
+# interface may come up at all; the HOTPLUG SLOT decides whether the physical
+# interface is powered:
+#
+#   /sys/bus/pci/slots/<slot>/power      1 = up, 0 = down
+#
+# Activation asserts the gate and then the slot, in that order. Deactivation
+# reverses it: the slot is parked FIRST, so the devices are unconfigured while
+# the gate is still open, and only then is the gate closed. Closing the gate
+# on a still-enumerated card is what leaves a stale device behind.
+#
+# NEVER HARDCODE THE SLOT NAME. The slot DIRECTORY name is assigned by
+# whichever hotplug driver claimed the port — pciehp names it by slot number
+# ("0"), acpiphp by address ("0000:01:00") — so the name is the volatile part
+# and the ADDRESS is the identity. This is the same lesson as never hardcoding
+# a GPU index, pointing the other way, and slot_dir() below resolves it: by
+# the card's own sysfs path when the card is present, and by the root port's
+# secondary bus number when it is not (which is exactly when enabling needs
+# it).
+#
+# PARKING THE SLOT TAKES THE eGPU's SENSORS WITH IT. The thermal daemon's
+# interlock is built on them, so it will correctly read an unreadable sensor
+# and hold both ladders at maximum until the card returns. That is the designed
+# response, not a fault.
+#
+#   sudo egpu-enable.sh              activate: gate, slot, wait for the link
+#   sudo egpu-enable.sh --status     report gate and slot, change nothing
+#   sudo egpu-enable.sh --disable    deactivate: park the slot, close the gate
 #   sudo egpu-enable.sh --timeout 90
 set -uo pipefail
 
@@ -37,7 +62,7 @@ while [ $# -gt 0 ]; do
     --status)  ACTION=status; shift ;;
     --disable) ACTION=disable; shift ;;
     --timeout) TIMEOUT="${2:-60}"; shift 2 ;;
-    -h|--help) sed -n '2,29p' "$0" | sed 's/^# \?//'; exit 0 ;;
+    -h|--help) sed -n '2,53p' "$0" | sed 's/^# \?//'; exit 0 ;;
     *) echo "unknown option: $1" >&2; exit 2 ;;
   esac
 done
@@ -64,6 +89,45 @@ CONN="$WMI/egpu_connected"
 
 rd() { cat "$1" 2>/dev/null || echo '?'; }
 
+# Print the hotplug slot directory that carries EGPU_PCI, or nothing.
+# Two tiers, because enabling has to find the slot while the card is absent.
+slot_dir() {
+  [ -n "${EGPU_SLOT_DIR:-}" ] && { printf '%s' "$EGPU_SLOT_DIR"; return 0; }
+  local d addr real dom bus sec sub
+  # TIER 1 — the card is on the bus: its real sysfs path contains the
+  # address of every bridge above it, the slot's included. Exact.
+  real=$(readlink -f "/sys/bus/pci/devices/${EGPU_PCI}" 2>/dev/null)
+  if [ -n "$real" ] && [ -d "$real" ]; then
+    for d in /sys/bus/pci/slots/*/; do
+      addr=$(cat "$d/address" 2>/dev/null) || continue
+      case "$real" in *"/${addr}."*) printf '%s' "$d"; return 0 ;; esac
+    done
+  fi
+  # TIER 2 — the card is absent. Find the bridge whose bus range CONTAINS
+  # the card's bus and sits closest to the root, then match the slot by
+  # that bridge's secondary bus. Root ports do not come and go with the
+  # dock, so this works with the gate shut.
+  dom=${EGPU_PCI%%:*}
+  bus=$((16#$(printf '%s' "$EGPU_PCI" | cut -d: -f2)))
+  local best_sec=256 best_addr=''
+  for d in /sys/bus/pci/devices/${dom}:*/; do
+    [ -e "$d/secondary_bus_number" ] || continue
+    sec=$(cat "$d/secondary_bus_number" 2>/dev/null) || continue
+    sub=$(cat "$d/subordinate_bus_number" 2>/dev/null) || continue
+    [ "$bus" -ge "$sec" ] && [ "$bus" -le "$sub" ] || continue
+    [ "$sec" -lt "$best_sec" ] && {
+      best_sec=$sec
+      best_addr=$(printf '%s:%02x:00' "$dom" "$sec")
+    }
+  done
+  [ -n "$best_addr" ] || return 1
+  for d in /sys/bus/pci/slots/*/; do
+    addr=$(cat "$d/address" 2>/dev/null) || continue
+    [ "$addr" = "$best_addr" ] && { printf '%s' "$d"; return 0; }
+  done
+  return 1
+}
+
 connected="$(rd "$CONN")"
 gate="$(rd "$GATE")"
 on_bus=$([ -d "/sys/bus/pci/devices/${EGPU_PCI}" ] && echo yes || echo no)
@@ -72,8 +136,19 @@ if [ "$ACTION" = status ]; then
   printf 'egpu_connected = %s   (1 = dock physically attached)\n' "$connected"
   printf 'egpu_enable    = %s   (1 = PCIe interface enabled)\n' "$gate"
   printf 'on PCI bus     = %s   (%s)\n' "$on_bus" "$EGPU_PCI"
+  SLOT="$(slot_dir || true)"
+  if [ -n "$SLOT" ]; then
+    printf 'slot power     = %s   (1 = physical interface up)\n' \
+      "$(rd "$SLOT/power")"
+    printf 'slot           = %s   (address %s, adapter %s)\n' \
+      "$(basename "$SLOT")" "$(rd "$SLOT/address")" "$(rd "$SLOT/adapter")"
+  else
+    printf 'slot power     = ?   (no hotplug slot resolved for %s)\n' "$EGPU_PCI"
+  fi
   if [ "$connected" = 1 ] && [ "$gate" != 1 ]; then
     printf '\n  Dock attached but the GATE IS CLOSED. Run: sudo egpu-enable.sh\n'
+  elif [ -n "$SLOT" ] && [ "$(rd "$SLOT/power")" = 0 ]; then
+    printf '\n  Gate open but the SLOT IS PARKED. Run: sudo egpu-enable.sh\n'
   fi
   exit 0
 fi
@@ -81,8 +156,33 @@ fi
 [ "$(id -u)" -eq 0 ] || { echo "egpu-enable: run with sudo" >&2; exit 1; }
 
 if [ "$ACTION" = disable ]; then
+  # PARK THE SLOT FIRST. Unconfiguring the devices while the gate is still
+  # open is the orderly way down; closing the gate under an enumerated card
+  # leaves a stale device behind.
+  SLOT="$(slot_dir || true)"
+  if [ -n "$SLOT" ] && [ -w "$SLOT/power" ]; then
+    if [ "$(rd "$SLOT/power")" = 0 ]; then
+      echo "egpu-enable: slot $(basename "$SLOT") already parked"
+    elif echo 0 > "$SLOT/power" 2>/dev/null; then
+      echo "egpu-enable: slot $(basename "$SLOT") parked (power=0)"
+      # The devices go away asynchronously; give the removal a moment so
+      # the gate write below lands on a slot that is already quiet.
+      for _ in 1 2 3 4 5 6 7 8 9 10; do
+        [ -d "/sys/bus/pci/devices/${EGPU_PCI}" ] || break
+        sleep 0.5
+      done
+      [ -d "/sys/bus/pci/devices/${EGPU_PCI}" ] && \
+        echo "egpu-enable: WARNING ${EGPU_PCI} still on the bus after parking" >&2
+    else
+      echo "egpu-enable: WARNING could not park slot $(basename "$SLOT")" >&2
+    fi
+  else
+    echo "egpu-enable: no writable hotplug slot resolved — closing the gate only" >&2
+  fi
   echo 0 > "$GATE" || { echo "egpu-enable: write failed" >&2; exit 1; }
   echo "egpu-enable: gate closed (egpu_enable=0)"
+  echo "egpu-enable: dock deactivated. The thermal daemon will hold both"
+  echo "             ladders at maximum while the eGPU sensors are gone."
   exit 0
 fi
 
@@ -107,6 +207,22 @@ if [ "$gate" != 1 ]; then
   echo 1 > "$GATE" || { echo "egpu-enable: write to $GATE failed" >&2; exit 1; }
 else
   echo "egpu-enable: gate already open but card not on the bus — waiting for the link"
+fi
+
+# THEN the physical interface. After the gate, because the gate is what
+# permits the link to train at all; a slot powered up behind a closed gate
+# has nothing to train against.
+SLOT="$(slot_dir || true)"
+if [ -n "$SLOT" ]; then
+  if [ "$(rd "$SLOT/power")" = 1 ]; then
+    echo "egpu-enable: slot $(basename "$SLOT") already up (power=1)"
+  elif echo 1 > "$SLOT/power" 2>/dev/null; then
+    echo "egpu-enable: slot $(basename "$SLOT") powered up (power=1)"
+  else
+    echo "egpu-enable: WARNING could not power up slot $(basename "$SLOT")" >&2
+  fi
+else
+  echo "egpu-enable: no hotplug slot resolved for ${EGPU_PCI} — relying on the gate alone" >&2
 fi
 
 # --- wait for the link ------------------------------------------------------

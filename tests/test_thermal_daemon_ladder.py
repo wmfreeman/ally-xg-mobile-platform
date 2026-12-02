@@ -1158,8 +1158,13 @@ def test_the_machine_mode_is_the_loudest_surfaces(daemon, world):
 
 
 def _fresh(daemon, **kw):
+    """A ctx in the INFERENCE profile unless a test overrides it — the
+    tuning this file was written against (see Sim.__init__). Pass
+    profile=... to change it."""
     ctx = daemon.fresh_ctx(daemon.now() if not kw.get("_t") else kw["_t"])
     kw.pop("_t", None)
+    ctx["profile"] = kw.pop("profile", daemon.PROFILE_INFERENCE)
+    ctx["ascent"] = daemon.PROFILES[ctx["profile"]]["ascent"]
     ctx.update(kw)
     return ctx
 
@@ -1276,8 +1281,15 @@ def _facts(*, edge=32.0, cpu=33.0, junction=33.0, power_w=10.0, busy=0,
 
 
 def _settled(daemon, t0=0.0):
-    """Both ladders at their bottom rung, honestly walked there."""
+    """Both ladders at their bottom rung, honestly walked there.
+
+    IN THE INFERENCE PROFILE, like everything else in this file: these
+    scenarios drive eGPU load and expect it to reach the top, which only
+    a profile that permits load pre-emption does. See Sim.__init__.
+    """
     ctx = daemon.fresh_ctx(t0)
+    ctx["profile"] = daemon.PROFILE_INFERENCE
+    ctx["ascent"] = daemon.PROFILES[daemon.PROFILE_INFERENCE]["ascent"]
     t = t0
     guard = 0
     while any(ctx["surfaces"][k]["rung"] != daemon.SURFACES[k]["bottom"]

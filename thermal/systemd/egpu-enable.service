@@ -11,6 +11,13 @@
 # (it re-detects every tick and is correct with the card absent), but
 # starting with the card already present avoids a pointless first tick
 # reporting a detached dock.
+#
+# THAT ORDERING ALSO BUYS THE SHUTDOWN ORDER, which is why ExecStop can be
+# this simple. systemd stops units in reverse dependency order, so
+# Before=glados-thermal.service means the thermal daemon stops FIRST — its
+# bye() releases both fan surfaces — and only then does this unit's
+# ExecStop park the dock. Parking first would pull the eGPU's sensors out
+# from under a daemon that was still governing on them.
 Description=Enable XG Mobile eGPU PCIe interface (asus-nb-wmi egpu_enable)
 Documentation=file:/usr/local/bin/egpu-enable.sh
 After=systemd-modules-load.service basic.target
@@ -24,6 +31,23 @@ ExecStart=/usr/local/bin/egpu-enable.sh --timeout 60
 # Exit 4 is "no dock attached" — a normal, expected state, not a failure.
 # Without this the unit goes degraded on every boot with the dock off.
 SuccessExitStatus=0 4
+# CLEAN SHUTDOWN PARKS THE DOCK. On a clean stop — including system
+# shutdown and reboot — the slot is powered down and the gate closed, so
+# the dock is disconnected in an orderly way rather than losing power
+# underneath an enumerated card.
+#
+# THIS ALSO RUNS ON `systemctl stop` AND `systemctl restart` of this unit,
+# which is correct but worth knowing: reinstalling stage 45 will park the
+# dock and then re-activate it.
+#
+# `-` prefix: a failure to park must never block shutdown. The worst case
+# is the dock losing power un-parked, which is the old behaviour, and a
+# shutdown that hangs is strictly worse than that.
+ExecStop=-/usr/local/bin/egpu-enable.sh --disable
+# The park polls for the devices to leave the bus (up to 5 s) before
+# closing the gate. 30 s leaves room for that without ever being the
+# thing that stalls a reboot.
+TimeoutStopSec=30
 StandardOutput=journal
 StandardError=journal
 

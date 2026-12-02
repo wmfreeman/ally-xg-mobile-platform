@@ -70,6 +70,10 @@ for f in ally-platform gpu_resolve.sh gpu-watch.sh thermal-guard.sh \
   install -m 0755 "$HERE/bin/$f" "/usr/local/bin/$f"
 done
 install -m 0644 "$HERE/lib/gpu_roles.py" /usr/local/lib/ally-platform/gpu_roles.py
+# The CLI's renderers. Real files, not inline strings - see ally_status.py.
+for f in ally_status.py ally_display.py; do
+  [ -e "$HERE/lib/$f" ] && install -m 0644 "$HERE/lib/$f" "/usr/local/lib/ally-platform/$f"
+done
 ok "tools -> /usr/local/bin, gpu_roles.py -> /usr/local/lib/ally-platform"
 
 # --- the PCIe gate unit -----------------------------------------------------

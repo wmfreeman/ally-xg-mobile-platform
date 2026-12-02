@@ -178,7 +178,7 @@ Each profile also moves both power levers, and shifts where the ladder rests:
 | | ladder offset | APU `platform_profile` | eGPU `pp_power_profile_mode` | guard |
 |---|---|---|---|---|
 | `passive` | +6 °C | `quiet` | `2 POWER_SAVING` | — |
-| `balanced` | +3 °C | `balanced` | `0 BOOTUP_DEFAULT` | — |
+| **`balanced`** *(default)* | +3 °C | `balanced` | `0 BOOTUP_DEFAULT` | — |
 | `aggressive` | 0 °C | `performance` | `1 3D_FULL_SCREEN` | — |
 | `inference` | 0 °C | `performance` | `5 COMPUTE` | **armed** |
 
@@ -248,9 +248,61 @@ its fan spinning, `egpu_connected=1` — and **nothing on the PCI bus**. That
 is the most confusing state this platform has.
 
 ```bash
-sudo egpu-enable.sh              # open the gate, wait for the link
+sudo egpu-enable.sh              # activate: gate, slot, wait for the link
 sudo egpu-enable.sh --status     # report only, change nothing
+sudo egpu-enable.sh --disable    # deactivate: park the slot, close the gate
 ```
+
+### 2b. The physical interface — the hotplug slot
+
+The gate is necessary but not sufficient. A second lever powers the physical
+interface:
+
+```
+/sys/bus/pci/slots/<slot>/power      1 = up, 0 = down
+```
+
+The order is **not symmetric**, and that is the point:
+
+```
+activate    egpu_enable = 1   then   slot power = 1   then wait for the link
+deactivate  slot power  = 0   then   egpu_enable = 0
+```
+
+The gate goes first going up, because a slot powered up behind a closed gate
+has nothing to train against. Going down the slot is parked first, so the
+devices are unconfigured in an orderly way — closing the gate under a
+still-enumerated card is what leaves a stale device behind.
+
+> **Never hardcode the slot name.** `pciehp` names the slot by number
+> (`/sys/bus/pci/slots/0/`); `acpiphp` names it by address
+> (`/sys/bus/pci/slots/0000:01:00/`). Both drivers load here and `pciehp` wins,
+> so it is `0` — but the **name is driver-assigned and the address is the
+> identity**. The same lesson as the GPU index, pointing the other way.
+> `slot_dir()` resolves it from the card's sysfs path when the card is present,
+> and from the root port's `secondary_bus_number` when it is not — which is
+> exactly when activation needs it. See FINDINGS §19.
+
+> **Deactivating makes the machine loud.** Parking the slot takes the eGPU's
+> hwmon with it, and the daemon's interlock is built on those sensors — so it
+> correctly holds **both** ladders at maximum until the card returns. Designed
+> response, not a fault.
+
+### 2c. Clean shutdown parks the dock
+
+`egpu-enable.service` carries `ExecStop=-/usr/local/bin/egpu-enable.sh
+--disable`, so a clean stop — including system shutdown and reboot — parks the
+slot and closes the gate rather than letting the dock lose power underneath an
+enumerated card.
+
+The shutdown *order* comes free from the existing `Before=glados-thermal.service`:
+systemd stops units in reverse dependency order, so the thermal daemon stops
+first (its `bye()` releases both fan surfaces) and only then is the dock
+parked. Parking first would pull the sensors out from under a daemon still
+governing on them.
+
+This also runs on `systemctl stop`/`restart` of that unit, so reinstalling
+stage 45 parks the dock and then reactivates it.
 
 `egpu-enable.service` is installed and enabled by stage 45 so this happens
 at boot, ordered before the thermal daemon. It exits cleanly when no dock is
@@ -333,8 +385,8 @@ index 0, which is how it survives casual testing.
 
 | Command | What it tells you |
 |---|---|
-| **`ally-platform`** | **The front door.** Interactive menu, or `status` / `profile <name>` / `gpu on\|off\|status` / `guard -- <cmd>`. Owns no policy; wraps the three tools below. |
-| `egpu-enable.sh` | Opens the PCIe gate and waits for link-up. `--status`, `--disable`, `--timeout N`. |
+| **`ally-platform`** | **The front door.** Interactive menu — Change Profile, Activate/Deactivate dock, External Display, Status — or non-interactively `status`, `profile [<name>]`, `dock status\|on\|off`, `display`, `guard -- <cmd>`. Owns no policy; wraps the tools below. Renderers live in `lib/ally_status.py` and `lib/ally_display.py`. |
+| `egpu-enable.sh` | Activates the dock: firmware gate **and** hotplug slot, then waits for link-up. `--status` (also reports slot power), `--disable` (parks the slot, then closes the gate), `--timeout N`. |
 | `egpu-status.sh` | One screen: gate, PCI, driver, render nodes, ROCm/Vulkan, both fan ladders, thermals. No root. |
 | `egpu-wait.sh [secs]` | Blocks until the card is genuinely ready (4 independent checks). Exit 1 on timeout. Writes nothing. |
 | `gpu_resolve.sh <role> <verb>` | `index`, `vkindex`, `gfx`, `pci`, `render`, `check`, `vkcheck`. |
@@ -443,6 +495,8 @@ thermal/config/         system-thermal-daemon.conf (shipped defaults)
 thermal/systemd/        glados-thermal.service, egpu-enable.service
 bin/ally-platform       the CLI front door (menu + subcommands)
 bin/                    platform tools → /usr/local/bin
+lib/ally_status.py      status renderer  → /usr/local/lib/ally-platform
+lib/ally_display.py     display poller   → /usr/local/lib/ally-platform
 tests/                  offline test suite (no hardware, no root)
 docs/FINDINGS.md        the measurements and dead ends behind every choice
 docs/THERMAL-GUARD.md   the inference-time guard

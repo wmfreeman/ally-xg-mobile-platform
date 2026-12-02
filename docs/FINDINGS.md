@@ -1072,3 +1072,81 @@ run has yet driven this card to edge 80 °C with the recalibrated guard armed.
 The claim here is only that 80/70 cannot fire during healthy operation and
 retains 20 °C of headroom under the hardware trip — not that 80 °C is the
 optimum. A sweep belongs here when one has been run.
+
+## 19. The eGPU has TWO activation levers, and the hotplug slot's NAME is not stable (found 2026-12-02)
+
+The gate (`egpu_enable`) is necessary but it is not the whole story. There
+is a second lever, and it is the one that powers the physical interface:
+
+```
+/sys/bus/pci/slots/<slot>/power      1 = up, 0 = down   (mode 644, root)
+```
+
+On this host that slot reads `1` and has throughout, which is why
+`egpu-enable.sh` worked for a year without touching it: the gate alone was
+enough to train the link from a cold boot. Where it matters is the way **down**
+— closing the gate under a still-enumerated card leaves a stale device behind,
+whereas parking the slot first unconfigures the devices in an orderly way.
+
+### The order is not symmetric
+
+```
+activate    egpu_enable = 1   then   slot power = 1   then wait for the link
+deactivate  slot power  = 0   then   egpu_enable = 0
+```
+
+The gate goes first on the way up because it is what permits the link to train
+at all — a slot powered up behind a closed gate has nothing to train against.
+Deactivation reverses it.
+
+### THE SLOT'S DIRECTORY NAME IS DRIVER-ASSIGNED. Do not hardcode it
+
+This is the same trap as the GPU index, pointing the other way: here the
+**name** is the volatile part and the **address** is the identity.
+
+| hotplug driver | names the slot |
+|---|---|
+| `pciehp` | by slot number — `/sys/bus/pci/slots/0/` |
+| `acpiphp` | by address — `/sys/bus/pci/slots/0000:01:00/` |
+
+Both drivers are loaded on this host; `pciehp` claimed the port, so the slot is
+`0`. A script written against `0000:01:00` fails here, and a script written
+against `0` fails anywhere `acpiphp` wins. `slot_dir()` resolves it two ways:
+
+1. **Card present** — the slot's `address` appears in the card's own real sysfs
+   path (`/sys/devices/pci0000:00/0000:00:01.1/0000:01:00.0/.../0000:03:00.0`).
+   Exact.
+2. **Card absent** — which is exactly when *enabling* needs the slot. Find the
+   bridge whose `secondary_bus_number`..`subordinate_bus_number` range contains
+   the card's bus and sits closest to the root, then match the slot by that
+   bridge's secondary bus. Root ports do not come and go with the dock, so this
+   works with the gate shut.
+
+Both tiers were verified to resolve slot `0`, and a bus with no hotplug slot
+(the iGPU's, bus 09) correctly resolves to nothing.
+
+### Unresolved: what `power = 0` actually does here
+
+The slot reports **no power controller**:
+
+```
+pciehp: Slot #0  AttnBtn- PwrCtrl- MRL- AttnInd- PwrInd-
+                 HotPlug+ Surprise+ Interlock- NoCompl+ LLActRep+
+```
+
+`PwrCtrl-`. Reading pciehp, `remove_board()` gates the actual
+`pciehp_power_off_slot()` behind `POWER_CTRL(ctrl)`, which suggests that on this
+slot a `0` **unconfigures and removes the devices without physically cutting
+slot power or disabling the link**. That is inference, not measurement: there is
+no kernel source tree on this host, `lspci -vv` will not return `SltCap`
+unprivileged, and no documentation found describes pciehp's behaviour when
+`PwrCtrl` is absent. **Not yet written to.** Resolve with one privileged
+`lspci -vv -s 00:01.1` before relying on the distinction.
+
+### Parking takes the sensors with it
+
+The eGPU's hwmon goes away with the card, and the thermal daemon's interlock is
+built on it. The daemon will read an unreadable sensor and hold **both** ladders
+at maximum until the card returns. That is the designed response, not a fault —
+but it means deactivating the dock makes the machine loud until it is
+reactivated or the daemon is stopped.
