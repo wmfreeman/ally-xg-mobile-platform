@@ -1,6 +1,26 @@
 [Unit]
-Description=GlaDOS thermal policy (Ally + XG Mobile fan curves, performance profile)
-After=multi-user.target
+# THE FAN AUTHORITY STARTS EARLY, AND DELIBERATELY NOT AFTER
+# multi-user.target. It used to, and that was a safety bug: multi-user
+# is not reached until everything wanted by it has settled, which on this
+# host meant waiting out systemd-networkd-wait-online — measured at
+# 2min 0.194s, and it FAILS. The fans therefore ran on the FIRMWARE CURVE
+# for 139 s of every boot, and the firmware curve is the one that powered
+# this host off on 2026-08-07 (FINDINGS s1). A thermal governor must not
+# be ordered behind the network.
+#
+# basic.target is reached at ~11 s. systemd-modules-load is named because
+# the Ally curve needs asus_custom_fan_curve, which arrives with
+# asus_nb_wmi.
+#
+# egpu-enable.service still runs first — it declares
+# Before=glados-thermal.service, which also buys the SHUTDOWN order this
+# depends on (see that unit's ExecStop). That costs the ~28 s the EC takes
+# to accept the gate write, so the realistic start is ~40 s rather than
+# 11 s. Splitting the dock park into its own unit would let this start
+# immediately; it has not been needed, because the box is cold and idle
+# for those 28 s and this daemon brings every surface up at rung 0.
+Description=Thermal policy (Ally + XG Mobile fan curves, performance profiles)
+After=systemd-modules-load.service basic.target
 
 [Service]
 Type=simple

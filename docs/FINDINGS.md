@@ -1183,3 +1183,51 @@ built on it. The daemon will read an unreadable sensor and hold **both** ladders
 at maximum until the card returns. That is the designed response, not a fault —
 but it means deactivating the dock makes the machine loud until it is
 reactivated or the daemon is stopped.
+
+## 20. The fan authority was ordered behind the network, and ran the firmware curve for 139 s of every boot (measured 2026-12-02)
+
+`glados-thermal.service` shipped with `After=multi-user.target` from the initial
+import. That target is not reached until everything wanted by it has settled —
+and on this host:
+
+```
+boot                                   02:44:29
+basic.target                           02:44:40   (+11 s)
+systemd-networkd-wait-online.service   2min 0.194s   <- and it FAILED
+multi-user.target                      02:46:48   (+139 s)
+glados-thermal.service  started        02:46:48
+```
+
+So **both fans ran on the firmware curve for 139 seconds of every boot**, waiting
+for a network timeout that has nothing to do with cooling. The firmware curve is
+the one that powered this host off (§1): `cpu_fan` capped at 66/255, dock
+`table[2]` flat at 34/255. A thermal governor must not be ordered behind the
+network.
+
+Now `After=systemd-modules-load.service basic.target`. `WantedBy=multi-user.target`
+stays — that is enablement, not ordering, and the two are easy to confuse.
+
+### The remaining delay is the EC, and it is real
+
+`egpu-enable.service` still runs first, because its `Before=glados-thermal.service`
+also buys the shutdown order the dock park depends on. It takes ~28 s, and almost
+all of that is one blocking write:
+
+```
+02:44:41.026  egpu-enable: opening the gate (egpu_enable 1)
+02:45:07.986  egpu-enable: gate open (egpu_enable=1)
+```
+
+**26.96 s inside a single `echo 1 > egpu_enable`.** The EC accepts the write
+eventually; the shell just blocks until it does. (This is the same write that
+reports `EIO` on success — §19.) The retry loop added in §19 is 10 × 0.3 s and
+never ran: the attribute already read `1` on the first check, because the block
+*was* the write.
+
+`Type=oneshot` means `TimeoutStartSec` defaults to `infinity`, so nothing kills
+it mid-write — checked rather than assumed.
+
+Realistic start for the fan daemon is therefore ~40 s, not 11 s. Splitting the
+dock park into a shutdown-only unit ordered after the daemon would recover the
+difference. Not done: the box is cold and idle during those 28 s, and the daemon
+brings every surface up at rung 0 regardless.

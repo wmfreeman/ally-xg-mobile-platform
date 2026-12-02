@@ -206,6 +206,21 @@ ally-platform status               # profile, both ladders, guard, sensors
 ally-platform profile inference    # switch live; no restart, no sudo
 ```
 
+### Boot ordering
+
+The daemon is ordered `After=systemd-modules-load.service basic.target` —
+**deliberately not** `After=multi-user.target`, which is what it shipped with.
+That target waits for everything wanted by it, including
+`systemd-networkd-wait-online` (measured at 2 min on this host, and it fails),
+so the fans ran on the **firmware curve** — the one that powered this host off
+— for 139 s of every boot. A thermal governor must not be ordered behind the
+network. `WantedBy=multi-user.target` stays: that is enablement, not ordering.
+
+`egpu-enable.service` still runs first, since its `Before=` also buys the
+shutdown order the dock park depends on. It costs ~28 s, almost all of it
+inside one blocking `echo 1 > egpu_enable` — the EC accepts the write
+eventually. Realistic start for the fan daemon is ~40 s. See FINDINGS §20.
+
 ### Tuning
 
 Edit `/etc/system-thermal-daemon.conf`, then
