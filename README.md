@@ -374,9 +374,18 @@ which are compositor concepts and need a display server this box does not run.
 has its display core up (DCN 3.0, DMUB loaded) but no framebuffer of its own,
 because nothing is connected to it. Disabling `eDP-1` alone therefore gives a
 console rendering into a disabled output — visible nowhere. Moving it properly
-needs a framebuffer on the eGPU (plug something into `DP-1`/`HDMI-A-1`) plus
-`fbcon=map:1` on the cmdline. Recommended instead: leave the internal panel as
-the recovery console and let the compositor claim the dock's output.
+needs a framebuffer on the eGPU (plug something into its DisplayPort or
+`HDMI-A-1`) plus `fbcon=map:1` on the cmdline. Recommended instead: leave the
+internal panel as the recovery console and let the compositor claim the dock's
+output.
+
+> **Connector names are not stable across reboots.** Measured: the dock's
+> DisplayPort was `card1-DP-1` before one reboot and `card0-DP-9` after it — and
+> `DP-1` then belonged to the *iGPU*. So never persist a connector name: not in
+> a `video=` kernel parameter, not in `gamescope --prefer-output`, not in a unit
+> file. Resolve it from the **PCI address** at runtime, which is what
+> `ally-platform display` does and why it survived the renumber unchanged.
+> FINDINGS §21.
 
 `egpu-enable.service` is installed and enabled by stage 45 so this happens
 at boot, ordered before the thermal daemon. It exits cleanly when no dock is

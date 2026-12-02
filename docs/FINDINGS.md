@@ -1231,3 +1231,40 @@ Realistic start for the fan daemon is therefore ~40 s, not 11 s. Splitting the
 dock park into a shutdown-only unit ordered after the daemon would recover the
 difference. Not done: the box is cold and idle during those 28 s, and the daemon
 brings every surface up at rung 0 regardless.
+
+## 21. DRM card numbers AND connector names are not stable across reboots (observed 2026-12-02)
+
+The same two GPUs, before and after a single reboot:
+
+| | before | after |
+|---|---|---|
+| eGPU `0000:03:00.0` | `card1` — **`DP-1`**, `HDMI-A-1`, `Writeback-1` | `card0` — **`DP-9`**, `HDMI-A-1`, `Writeback-2` |
+| iGPU `0000:09:00.0` | `card2` — `DP-2`…`DP-9`, `eDP-1` | `card1` — `DP-1`…`DP-8`, `eDP-1` |
+
+Two separate things moved. The **card number** swapped, which was expected — §6 already says hwmon and device indices move. But the **connector name moved too**: the dock's DisplayPort went from `DP-1` to `DP-9`, and `DP-1` now belongs to the *iGPU*. A script that remembered "the dock's display is DP-1" would, after one reboot, be addressing the internal panel.
+
+The mechanism is **not confirmed** — the per-type connector index appears to depend on the order the two amdgpu devices register, but that was not proved and no documentation was consulted for it. The observation is what matters.
+
+### What this breaks
+
+Anything that persists a connector name:
+
+```
+video=DP-1:e                      kernel cmdline — would force the WRONG output
+gamescope --prefer-output DP-1    would target the wrong display
+```
+
+`video=eDP-1:d` is comparatively safe only because there is exactly one eDP on this
+machine, which is luck rather than a guarantee.
+
+### What survives
+
+`lib/ally_display.py` resolves **card → PCI address** on every run and labels each
+connector by its owning GPU, so it reported the dock's outputs correctly both
+before and after the renumber without a change. That is the same rule as §19's
+slot resolution and the GPU-index rule in the README: **the name is the volatile
+part, the PCI address is the identity.** Three independent instances of it on this
+platform now.
+
+For anything that must name a connector persistently, resolve it at runtime from
+the PCI address — do not bake the string in.
