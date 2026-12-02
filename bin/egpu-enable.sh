@@ -138,12 +138,16 @@ if [ "$ACTION" = status ]; then
   printf 'on PCI bus     = %s   (%s)\n' "$on_bus" "$EGPU_PCI"
   SLOT="$(slot_dir || true)"
   if [ -n "$SLOT" ]; then
-    printf 'slot power     = %s   (1 = physical interface up)\n' \
+    # `adapter` is the honest indicator; `power` reads 1 whatever happened,
+    # because this slot has no power controller (FINDINGS s19).
+    printf 'slot adapter   = %s   (1 = something enumerated in the slot)\n' \
+      "$(rd "$SLOT/adapter")"
+    printf 'slot power     = %s   (no power controller — always reads 1)\n' \
       "$(rd "$SLOT/power")"
-    printf 'slot           = %s   (address %s, adapter %s)\n' \
-      "$(basename "$SLOT")" "$(rd "$SLOT/address")" "$(rd "$SLOT/adapter")"
+    printf 'slot           = %s   (address %s)\n' \
+      "$(basename "$SLOT")" "$(rd "$SLOT/address")"
   else
-    printf 'slot power     = ?   (no hotplug slot resolved for %s)\n' "$EGPU_PCI"
+    printf 'slot           = ?   (no hotplug slot resolved for %s)\n' "$EGPU_PCI"
   fi
   if [ "$connected" = 1 ] && [ "$gate" != 1 ]; then
     printf '\n  Dock attached but the GATE IS CLOSED. Run: sudo egpu-enable.sh\n'
@@ -160,24 +164,29 @@ if [ "$ACTION" = disable ]; then
   # open is the orderly way down; closing the gate under an enumerated card
   # leaves a stale device behind.
   SLOT="$(slot_dir || true)"
-  if [ -n "$SLOT" ] && [ -w "$SLOT/power" ]; then
-    if [ "$(rd "$SLOT/power")" = 0 ]; then
-      echo "egpu-enable: slot $(basename "$SLOT") already parked"
-    elif echo 0 > "$SLOT/power" 2>/dev/null; then
-      echo "egpu-enable: slot $(basename "$SLOT") parked (power=0)"
-      # The devices go away asynchronously; give the removal a moment so
-      # the gate write below lands on a slot that is already quiet.
-      for _ in 1 2 3 4 5 6 7 8 9 10; do
-        [ -d "/sys/bus/pci/devices/${EGPU_PCI}" ] || break
-        sleep 0.5
-      done
-      [ -d "/sys/bus/pci/devices/${EGPU_PCI}" ] && \
-        echo "egpu-enable: WARNING ${EGPU_PCI} still on the bus after parking" >&2
+  if [ -n "$SLOT" ]; then
+    # WRITING 0 HERE UNCONFIGURES THE DEVICES. It does NOT latch a power
+    # state, and the attribute does not read back 0 afterwards: this slot
+    # has no power controller (pciehp reports PwrCtrl-), so there is no
+    # slot power for pciehp to hold down. MEASURED 2026-12-02 — the write
+    # succeeded, 0000:03:00.0 left the bus, `adapter` went 1 -> 0, and
+    # `power` still read 1. See FINDINGS s19.
+    #
+    # THE EVIDENCE IS THE CARD LEAVING THE BUS, not the value in the file.
+    echo 0 > "$SLOT/power" 2>/dev/null || true
+    gone=no
+    n=0
+    while [ "$n" -lt 20 ]; do
+      [ -d "/sys/bus/pci/devices/${EGPU_PCI}" ] || { gone=yes; break; }
+      n=$((n+1)); sleep 0.5
+    done
+    if [ "$gone" = yes ]; then
+      echo "egpu-enable: slot $(basename "$SLOT") unconfigured — ${EGPU_PCI} left the bus"
     else
-      echo "egpu-enable: WARNING could not park slot $(basename "$SLOT")" >&2
+      echo "egpu-enable: WARNING ${EGPU_PCI} still on the bus after the slot write" >&2
     fi
   else
-    echo "egpu-enable: no writable hotplug slot resolved — closing the gate only" >&2
+    echo "egpu-enable: no hotplug slot resolved — closing the gate only" >&2
   fi
   echo 0 > "$GATE" || { echo "egpu-enable: write failed" >&2; exit 1; }
   echo "egpu-enable: gate closed (egpu_enable=0)"
@@ -204,7 +213,29 @@ fi
 
 if [ "$gate" != 1 ]; then
   echo "egpu-enable: opening the gate (egpu_enable 1)"
-  echo 1 > "$GATE" || { echo "egpu-enable: write to $GATE failed" >&2; exit 1; }
+  # THE WRITE'S EXIT STATUS IS NOT EVIDENCE. This attribute reports
+  # "write error: Input/output error" on a write that TOOK EFFECT - the
+  # EC acknowledges late and the shell sees EIO. Measured on this host
+  # 2026-12-02: the write errored, and the very next read returned 1.
+  # Treating EIO as fatal aborted before the slot was asserted and before
+  # the link was waited for, which made egpu-enable.service fail at boot
+  # on a gate that had in fact opened.
+  #
+  # So: write, ignore the status, then BELIEVE THE ATTRIBUTE. Same rule as
+  # the dock fan - trust the hardware's own readback, not the request.
+  echo 1 > "$GATE" 2>/dev/null || true
+  settled=''
+  n=0
+  while [ "$n" -lt 10 ]; do
+    settled="$(rd "$GATE")"
+    [ "$settled" = 1 ] && break
+    n=$((n+1)); sleep 0.3
+  done
+  if [ "$settled" != 1 ]; then
+    echo "egpu-enable: $GATE did not take — reads '${settled}' after the write" >&2
+    exit 1
+  fi
+  echo "egpu-enable: gate open (egpu_enable=1)"
 else
   echo "egpu-enable: gate already open but card not on the bus — waiting for the link"
 fi
@@ -214,13 +245,11 @@ fi
 # has nothing to train against.
 SLOT="$(slot_dir || true)"
 if [ -n "$SLOT" ]; then
-  if [ "$(rd "$SLOT/power")" = 1 ]; then
-    echo "egpu-enable: slot $(basename "$SLOT") already up (power=1)"
-  elif echo 1 > "$SLOT/power" 2>/dev/null; then
-    echo "egpu-enable: slot $(basename "$SLOT") powered up (power=1)"
-  else
-    echo "egpu-enable: WARNING could not power up slot $(basename "$SLOT")" >&2
-  fi
+  # Asserted unconditionally and quietly. `power` reads 1 even when the
+  # slot is unconfigured, so its value cannot tell us whether this is
+  # needed - and writing 1 to an already-up slot is harmless.
+  echo 1 > "$SLOT/power" 2>/dev/null || true
+  echo "egpu-enable: slot $(basename "$SLOT") asserted (adapter=$(rd "$SLOT/adapter"))"
 else
   echo "egpu-enable: no hotplug slot resolved for ${EGPU_PCI} — relying on the gate alone" >&2
 fi

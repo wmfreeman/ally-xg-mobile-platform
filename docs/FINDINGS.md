@@ -1125,7 +1125,7 @@ against `0` fails anywhere `acpiphp` wins. `slot_dir()` resolves it two ways:
 Both tiers were verified to resolve slot `0`, and a bus with no hotplug slot
 (the iGPU's, bus 09) correctly resolves to nothing.
 
-### Unresolved: what `power = 0` actually does here
+### RESOLVED by measurement: `power = 0` unconfigures, it does not cut power
 
 The slot reports **no power controller**:
 
@@ -1134,14 +1134,47 @@ pciehp: Slot #0  AttnBtn- PwrCtrl- MRL- AttnInd- PwrInd-
                  HotPlug+ Surprise+ Interlock- NoCompl+ LLActRep+
 ```
 
-`PwrCtrl-`. Reading pciehp, `remove_board()` gates the actual
-`pciehp_power_off_slot()` behind `POWER_CTRL(ctrl)`, which suggests that on this
-slot a `0` **unconfigures and removes the devices without physically cutting
-slot power or disabling the link**. That is inference, not measurement: there is
-no kernel source tree on this host, `lspci -vv` will not return `SltCap`
-unprivileged, and no documentation found describes pciehp's behaviour when
-`PwrCtrl` is absent. **Not yet written to.** Resolve with one privileged
-`lspci -vv -s 00:01.1` before relying on the distinction.
+The inference recorded here first was that `remove_board()` gates the real
+`pciehp_power_off_slot()` behind `POWER_CTRL(ctrl)`, so a `0` would unconfigure
+the devices without cutting slot power. **Written to on 2026-12-02 and that is
+exactly what happens:**
+
+| | before | after `echo 0 > power` |
+|---|---|---|
+| `0000:03:00.0` on the bus | yes | **no** |
+| slot `adapter` | 1 | **0** |
+| slot `power` | 1 | **1** — unchanged |
+
+The write succeeded and the card left the bus, and the attribute **still reads
+1**. There is no slot power for pciehp to hold down, so nothing latches.
+
+**THE EVIDENCE IS THE CARD LEAVING THE BUS, NOT THE VALUE IN THE FILE.** A tool
+that reports "parked (power=0)" after that write is reporting a fiction — the
+first version of `egpu-enable.sh --disable` did exactly that. `--status` now
+prints `adapter` as the honest indicator and annotates `power` as always
+reading 1.
+
+### THE GATE WRITE REPORTS EIO ON A WRITE THAT WORKED
+
+Reactivating straight after a deactivate:
+
+```
+egpu-enable: opening the gate (egpu_enable 1)
+/usr/local/bin/egpu-enable.sh: line 207: echo: write error: Input/output error
+egpu-enable: write to /sys/.../egpu_enable failed
+```
+
+...and the very next read returned `egpu_enable = 1`. The write **took effect**;
+the EC acknowledges late and the shell sees `EIO`. This is not specific to this
+host — community projects report the same error on every distribution, on a
+switch that works.
+
+This mattered more than a stray message. The script treated the non-zero exit
+as fatal and aborted **before** asserting the slot and **before** waiting for
+the link, so `egpu-enable.service` would exit 1 and go `failed` at boot on a
+gate that had in fact opened. The write's exit status is now ignored and the
+**attribute is re-read** (up to 10 × 0.3 s) to decide — the same rule the dock
+fan already follows: trust the hardware's readback, never the request.
 
 ### Parking takes the sensors with it
 

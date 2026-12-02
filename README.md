@@ -288,6 +288,17 @@ still-enumerated card is what leaves a stale device behind.
 > correctly holds **both** ladders at maximum until the card returns. Designed
 > response, not a fault.
 
+> **`slot power` always reads 1.** This slot has no power controller
+> (`pciehp: ... PwrCtrl- ...`), so writing `0` unconfigures the devices but
+> latches nothing — measured. The honest indicator is `adapter` (and whether
+> the card is on the bus), which is what `--status` leads with. FINDINGS §19.
+
+> **The gate write reports `EIO` on a write that worked.** The EC acknowledges
+> late; the attribute reads back `1` regardless. `egpu-enable.sh` ignores the
+> write's exit status and re-reads the attribute — the same rule the dock fan
+> follows. Treating that error as fatal made the boot unit fail on a gate that
+> had opened.
+
 ### 2c. Clean shutdown parks the dock
 
 `egpu-enable.service` carries `ExecStop=-/usr/local/bin/egpu-enable.sh
