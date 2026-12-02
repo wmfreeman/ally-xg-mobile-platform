@@ -14,7 +14,7 @@
 #   ally-platform status               temps, fans, power, clocks
 #   ally-platform profile [<name>]     passive|balanced|aggressive|inference
 #   ally-platform dock status|on|off   activate / deactivate the dock
-#   ally-platform display              poll external displays
+#   ally-platform display [<conn> <state>]  list, or set on|off|detect
 #   ally-platform guard -- <command>   run a job under the thermal guard
 #
 # WHO MAY DO WHAT. Switching a profile goes over the daemon's control
@@ -233,63 +233,117 @@ menu_dock() {
   esac
 }
 
-# ================================================= 3) EXTERNAL DISPLAYS ====
-# Which tool, if any, can actually set a layout. "Primary" and "extended"
-# are COMPOSITOR concepts: the kernel can set a mode on a connector, but
-# there is no such thing as a primary display without something managing
-# the desktop. On a headless box this reports what is attached and says
-# plainly that it cannot arrange it.
-display_backend() {
-  if [ -n "${WAYLAND_DISPLAY:-}" ]; then
-    command -v wlr-randr >/dev/null && { echo "wlr-randr"; return 0; }
-    command -v kscreen-doctor >/dev/null && { echo "kscreen-doctor"; return 0; }
-  fi
-  if [ -n "${DISPLAY:-}" ]; then
-    command -v xrandr >/dev/null && { echo "xrandr"; return 0; }
-  fi
-  echo "none"; return 1
-}
+# ==================================================== 3) MANAGE DISPLAYS ==
+# ON / OFF / DETECT is the DRM *force* mechanism: writing to a connector's
+# `status` overrides what the kernel detected. It is kernel-level, so
+# unlike "primary" or "extended" - which are compositor concepts and need
+# a display server this box does not run - it works headless.
+#
+#   on      force the connector to be treated as connected, even with no
+#           EDID. For a display or KVM the kernel cannot probe.
+#   off     force it disconnected, which disables the output.
+#   detect  drop the override and go back to automatic probing.
 
-display_poll() {
-  render ally_display.py
+display_list() { render ally_display.py; }
+
+# index|connector|card|owner|status|enabled|edid
+display_rows() { render ally_display.py --plain; }
+
+display_set() {
+  local conn="$1" state="$2"
+  local path="/sys/class/drm/$conn/status"
+  [ -e "$path" ] || { err "no such connector: $conn"; return 2; }
+  case "$state" in on|off|detect) ;; *) err "state must be on|off|detect"; return 2 ;; esac
+
+  if [ "$state" = off ]; then
+    # REFUSE TO BLANK THE LAST DISPLAY WITHOUT BEING TOLD TWICE. The
+    # console is a framebuffer on one card; turning off the only enabled
+    # output on that card leaves nothing to look at, including nothing to
+    # read a failed boot on.
+    local rows live console_card target_card
+    rows=$(display_rows) || return 1
+    live=$(printf '%s\n' "$rows" | awk -F'|' '$5=="connected" && $6=="enabled"' | wc -l)
+    target_card=$(printf '%s\n' "$rows" | awk -F'|' -v c="$conn" '$2==c {print $3}')
+    console_card=$(python3 -c '
+import sys
+sys.path.insert(0, "'"$LIBDIR"'")
+import ally_display
+print(ally_display.console_card())' 2>/dev/null)
+    local is_live
+    is_live=$(printf '%s\n' "$rows" | awk -F'|' -v c="$conn" '$2==c && $5=="connected" && $6=="enabled" {print 1}')
+    if [ -n "$is_live" ] && [ "${live:-0}" -le 1 ]; then
+      warn "$conn is the ONLY connected, enabled display."
+      if [ "$target_card" = "$console_card" ]; then
+        warn "It also carries the TTY console ($console_card framebuffer)."
+        warn "Forcing it off leaves NO visible console - including no way"
+        warn "to watch a boot that fails. Recovery is blind typing, or"
+        warn "editing the kernel cmdline from GRUB."
+      fi
+      printf 'type "yes" to force it off anyway: '
+      local a; read -r a || return 1
+      [ "$a" = "yes" ] || { dim "  left unchanged"; return 1; }
+    fi
+  fi
+
+  if printf '%s\n' "$state" | sudo tee "$path" >/dev/null; then
+    b "$conn -> $state"
+    dim "  effective now: status=$(cat "$path" 2>/dev/null)"
+    [ "$state" = on ] && dim "  (a forced 'on' with no EDID reads as connected but has no modes)"
+    return 0
+  fi
+  err "could not write $path"
+  return 1
 }
 
 cmd_display() {
-  printf '\n'; b "External displays"; rule
-  display_poll
-  local backend; backend=$(display_backend) || true
-  if [ "$backend" = "none" ]; then
-    rule
-    warn "No display server is running, so no layout can be set."
-    dim "  session type : ${XDG_SESSION_TYPE:-unset}"
-    dim "  DISPLAY      : ${DISPLAY:-unset}"
-    dim "  WAYLAND_DISPLAY: ${WAYLAND_DISPLAY:-unset}"
-    dim ""
-    dim "  'Primary' and 'extended' are compositor concepts. Polling above"
-    dim "  is the kernel's own view and is accurate; arranging displays"
-    dim "  needs one of xrandr (X11), wlr-randr or kscreen-doctor"
-    dim "  (Wayland), or gamescope. None is installed."
-    return 1
-  fi
-  dim "  layout backend: $backend"
+  if [ $# -ge 2 ]; then display_set "$1" "$2"; return $?; fi
+  printf '\n'; b "Manage Displays"; rule
+  display_list
   return 0
 }
 
+menu_display_states() {
+  local conn="$1" owner="$2" status="$3"
+  while :; do
+    printf '\n'; b "$conn"; dim "$owner - currently $status"; rule
+    echo "  1) On      force connected (even with no EDID)"
+    echo "  2) Off     force disconnected (disables the output)"
+    echo "  3) Detect  back to automatic probing"
+    echo "  0) back"
+    printf '\nchoice: '
+    local c; read -r c || return 0
+    case "$c" in
+      1) display_set "$conn" on;     return 0 ;;
+      2) display_set "$conn" off;    return 0 ;;
+      3) display_set "$conn" detect; return 0 ;;
+      0|'') return 0 ;;
+      *) err "no such choice: $c" ;;
+    esac
+  done
+}
+
 menu_display() {
-  cmd_display || return 0
-  local backend; backend=$(display_backend)
-  echo "  1) make a display Primary"
-  echo "  2) make a display Secondary (extended)"
-  echo "  0) back"
-  printf '\nchoice: '
-  local c; read -r c || return 0
-  case "$c" in
-    1|2) err "not implemented for backend '$backend' yet"
-         dim "  the poll above is accurate; the layout step lands with the"
-         dim "  compositor this box will actually run" ;;
-    0|'') return 0 ;;
-    *) err "no such choice: $c" ;;
-  esac
+  while :; do
+    printf '\n'; b "Manage Displays"; rule
+    display_list
+    rule
+    dim "  select a connector by number to change its state"
+    echo "  0) back"
+    printf '\nchoice: '
+    local c; read -r c || return 0
+    [ "$c" = 0 ] && return 0
+    [ -z "$c" ] && return 0
+    case "$c" in
+      *[!0-9]*) err "no such choice: $c"; continue ;;
+    esac
+    local line
+    line=$(display_rows | awk -F'|' -v i="$c" '$1==i')
+    if [ -z "$line" ]; then err "no display numbered $c"; continue; fi
+    menu_display_states \
+      "$(printf '%s' "$line" | cut -d'|' -f2)" \
+      "$(printf '%s' "$line" | cut -d'|' -f4)" \
+      "$(printf '%s' "$line" | cut -d'|' -f5)"
+  done
 }
 
 # ====================================================== guard passthrough ==
@@ -314,7 +368,7 @@ menu() {
     rule
     echo "  1) Change Profile"
     echo "  2) Activate / Deactivate dock"
-    echo "  3) Activate External Display"
+    echo "  3) Manage Displays"
     echo "  4) Status"
     echo "  0) quit"
     printf '\nchoice: '

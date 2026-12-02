@@ -304,6 +304,54 @@ governing on them.
 This also runs on `systemctl stop`/`restart` of that unit, so reinstalling
 stage 45 parks the dock and then reactivates it.
 
+---
+
+## Managing displays
+
+`ally-platform` → **Manage Displays** lists every connector with its owning
+GPU, state, and EDID byte count, and sets any of them to **On**, **Off** or
+**Detect**.
+
+```
+   #   connector    owner            status        enabled   EDID     note
+   1   DP-1         XG Mobile dock   disconnected  disabled  -
+   2   HDMI-A-1     XG Mobile dock   disconnected  disabled  -
+ * 11  eDP-1        Ally internal    connected     enabled   128B     real  console
+```
+
+These three states are the **DRM force mechanism** — writing to a connector's
+`status` overrides what the kernel detected:
+
+| state | effect |
+|---|---|
+| `on` | force "connected" even with no EDID — for a display or KVM the kernel cannot probe |
+| `off` | force "disconnected", which disables the output |
+| `detect` | drop the override, back to automatic probing |
+
+It is **kernel-level, so it works headless** — unlike "primary" and "extended",
+which are compositor concepts and need a display server this box does not run.
+
+> **Forced and real read the same.** A later read of `status` returns the
+> *forced* value with no flag to say so; there is no sysfs attribute that
+> distinguishes them. EDID is the tell, which is why the byte count is a
+> column: `connected` with **no** EDID means forced, and `disconnected` **with**
+> EDID means forced off while something is actually plugged in. (Read that file
+> rather than `stat` it — sysfs reports size 0 whatever the contents.)
+
+> **Turning off the last display is guarded.** The TTY console is a framebuffer
+> on one card — here `card2`, the iGPU, which is `boot_vga=1`. Forcing off the
+> only connected, enabled output on that card leaves nothing to look at,
+> including no way to watch a boot that fails, so the menu demands a typed
+> `yes` and names the consequence first.
+
+**The console does not follow the eGPU.** `fb0` belongs to the iGPU; the eGPU
+has its display core up (DCN 3.0, DMUB loaded) but no framebuffer of its own,
+because nothing is connected to it. Disabling `eDP-1` alone therefore gives a
+console rendering into a disabled output — visible nowhere. Moving it properly
+needs a framebuffer on the eGPU (plug something into `DP-1`/`HDMI-A-1`) plus
+`fbcon=map:1` on the cmdline. Recommended instead: leave the internal panel as
+the recovery console and let the compositor claim the dock's output.
+
 `egpu-enable.service` is installed and enabled by stage 45 so this happens
 at boot, ordered before the thermal daemon. It exits cleanly when no dock is
 attached.
@@ -385,7 +433,7 @@ index 0, which is how it survives casual testing.
 
 | Command | What it tells you |
 |---|---|
-| **`ally-platform`** | **The front door.** Interactive menu — Change Profile, Activate/Deactivate dock, External Display, Status — or non-interactively `status`, `profile [<name>]`, `dock status\|on\|off`, `display`, `guard -- <cmd>`. Owns no policy; wraps the tools below. Renderers live in `lib/ally_status.py` and `lib/ally_display.py`. |
+| **`ally-platform`** | **The front door.** Interactive menu — Change Profile, Activate/Deactivate dock, Manage Displays, Status — or non-interactively `status`, `profile [<name>]`, `dock status\|on\|off`, `display [<conn> <on\|off\|detect>]`, `guard -- <cmd>`. Owns no policy; wraps the tools below. Renderers live in `lib/ally_status.py` and `lib/ally_display.py`. |
 | `egpu-enable.sh` | Activates the dock: firmware gate **and** hotplug slot, then waits for link-up. `--status` (also reports slot power), `--disable` (parks the slot, then closes the gate), `--timeout N`. |
 | `egpu-status.sh` | One screen: gate, PCI, driver, render nodes, ROCm/Vulkan, both fan ladders, thermals. No root. |
 | `egpu-wait.sh [secs]` | Blocks until the card is genuinely ready (4 independent checks). Exit 1 on timeout. Writes nothing. |
