@@ -582,6 +582,7 @@ lib/ally_status.py      status renderer  → /usr/local/lib/ally-platform
 lib/ally_display.py     display poller   → /usr/local/lib/ally-platform
 tests/                  offline test suite (no hardware, no root)
 docs/FINDINGS.md        the measurements and dead ends behind every choice
+docs/STEAM-RESEARCH.md  Steam/gamescope feasibility study (research only)
 docs/THERMAL-GUARD.md   the inference-time guard
 docs/HARDWARE-STATE.md  the captured state this repo reproduces
 ```
