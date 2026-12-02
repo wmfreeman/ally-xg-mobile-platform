@@ -159,7 +159,16 @@ if d.get("pinned"):
 cmd_profile() {
   require_socket || return 1
   if [ $# -eq 0 ]; then
-    say status | field profile
+    local now
+    now=$(say status | field profile)
+    if [ -n "$now" ]; then
+      printf '%s\n' "$now"
+    else
+      err "the daemon reports no profile"
+      dim "  it predates them; install the current build:"
+      dim "    sudo ./install.sh --only 40"
+      return 1
+    fi
     return 0
   fi
   local want="$1"
@@ -185,7 +194,17 @@ print("  thermal-guard ARMED" if d.get("guard_armed")
       else "  thermal-guard not armed")
 '
   else
-    err "refused: $(printf '%s' "$reply" | field reason)"
+    # `reason` is a refused-but-known verb; `error` is an unknown one,
+    # which is what a daemon too old to have profiles answers with.
+    local why
+    why=$(printf '%s' "$reply" | field reason)
+    [ -n "$why" ] || why=$(printf '%s' "$reply" | field error)
+    err "refused: ${why:-the daemon gave no reason}"
+    case "$why" in
+      *"unknown verb"*)
+        dim "  this daemon does not have profiles — it predates them."
+        dim "  install the current build:  sudo ./install.sh --only 40" ;;
+    esac
     return 1
   fi
 }
@@ -277,5 +296,5 @@ case "${1:-}" in
   gpu)       shift; cmd_gpu "$@" ;;
   guard)     shift; [ "${1:-}" = "--" ] && shift; cmd_guard -- "$@" ;;
   -h|--help) sed -n '2,20p' "$0" | sed 's/^# \?//' ;;
-  *)         err "unknown command: $1"; sed -n '8,16p' "$0" | sed 's/^# \?//'; exit 2 ;;
+  *)         err "unknown command: $1"; sed -n '10,15p' "$0" | sed 's/^# \?//'; exit 2 ;;
 esac
